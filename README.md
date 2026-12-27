@@ -30,6 +30,10 @@ Every step is real code, not a mock-up: the gateway really checks permissions be
 | --- | --- |
 | ![Router decision](docs/screenshots/router-decision.png) | ![Usage panel](docs/screenshots/usage-panel.png) |
 
+| Multi-key failover succeeded (key #1 failed → key #2 live) | All keys failed: per-key results listed in the chat box |
+| --- | --- |
+| ![Key failover](docs/screenshots/key-failover.png) | ![All keys failed](docs/screenshots/all-keys-failed.png) |
+
 ---
 
 ## What you can do in the demo
@@ -95,7 +99,17 @@ If `GEMINI_API_KEY` is missing, rejected, out of quota, rate-limited, times out 
 - the simulation itself is built **only from the redacted rows** the model would have received, so it cannot leak anything the live model wouldn't see;
 - the top-right pill shows at a glance whether a Gemini key is configured on the server.
 
-Error mapping: missing key, HTTP 429 quota vs rate limit, invalid/revoked API key (400/401/403), overloaded model (HTTP 502/503/504 / `UNAVAILABLE`), timeout (40 s), network error, deprecated/unknown model or blocked output. Upstream error text is compacted to one short line for the UI and audit log.
+Error mapping: missing key, HTTP 429 quota vs rate limit, invalid/revoked API key (400/401/403), overloaded model (HTTP 502/503/504 / `UNAVAILABLE`), timeout, network error, deprecated/unknown model or blocked output. Upstream error text is compacted to one short line for the UI and audit log.
+
+### Multiple API keys from different Google accounts (automatic failover loop)
+
+Set `GEMINI_API_KEYS` to a comma-separated list of keys (keys from different Google accounts / projects; `GEMINI_API_KEY` still works for a single key). For every prompt the server loops through the pool **in order**:
+
+1. Try key #1. On **any** error — quota exceeded, rate limit, invalid/revoked key, overloaded model, timeout, network error or model error — record `{ key #1, reason, detail }` and move to key #2.
+2. Keep going until one key returns a live answer. The chat badge shows which key answered (`🔑 key 2/3 · failover`) and a note says which earlier keys failed and why; the audit log records every `GEMINI_KEY_FAIL` and the successful `GEMINI_CALL` (`via key #2/3 (automatic failover)`).
+3. If **every** key fails, the chat box shows a card listing each key's result (`Key #1 · Gemini quota exceeded — …`, `Key #2 · …`) plus a deterministic simulated answer built only from the redacted rows. The audit log records each attempt plus `GEMINI_FALLBACK (All N API keys failed …)`.
+4. Key values never leave the server; the browser only ever sees key numbers (`#1`, `#2`, …) and counts. Health reports `keyCount`, so the top pill reads e.g. `🟢 3 Gemini keys configured · auto-failover`.
+5. When several keys are configured each attempt gets a shorter timeout (`50 s / keyCount`, min 12 s, max 30 s) so trying the whole pool stays inside the function limit; a single key keeps 40 s.
 
 > **Free-tier limits (read from AI Studio → Rate Limit for the free "Default Gemini Project", Dec 2026):**
 >
@@ -200,7 +214,7 @@ lib/
   rbac.ts                  role policies, row scopes, column lists, evaluateRbac(), permissionPolicyText()
   redact.ts                PII tokenisation + context serialisation
   router.ts                routing heuristic + pricing + cost/savings math
-  gemini.ts                server-side Gemini REST client + error mapping
+  gemini.ts                server-side Gemini REST client, multi-key pool + failover loop, error mapping
   simulate.ts              deterministic, clearly-labelled fallback answers (redacted rows only)
   pipeline.ts              orchestrator used by /api/chat
   session.ts               HMAC-signed session cookie helpers
@@ -227,7 +241,10 @@ npm run dev                  # http://localhost:3000
 Without a key the app runs fully in **labelled simulation** mode. To enable real Gemini calls, set:
 
 ```bash
+# one key…
 GEMINI_API_KEY=your_google_ai_studio_key
+# …or several keys from different accounts/projects, tried in order on any error:
+GEMINI_API_KEYS=key_from_account_1,key_from_account_2,key_from_account_3
 # optional overrides (defaults shown):
 GEMINI_FLASH_MODEL=gemini-3.5-flash-lite
 GEMINI_PRO_MODEL=gemini-4-hydrogen
@@ -235,13 +252,15 @@ GEMINI_THINKING_LEVEL=low
 SESSION_SECRET=some-long-random-string
 ```
 
+If both `GEMINI_API_KEYS` and `GEMINI_API_KEY` are set, the list is tried first and the single key is appended (duplicates collapse). Each account/project has its own free-tier quota, so a pool of keys from different accounts extends the daily limits (e.g. 3 accounts ≈ 1,500 Flash-lite requests/day and 60 Pro-lane requests/day) and keeps working when one account hits its limit.
+
 Get a key at <https://aistudio.google.com/apikey>. The key is only ever read on the server.
 
 ### Checks
 
 ```bash
 npm run lint     # TypeScript strict type-check
-npm run smoke    # 52 assertions: intent, permissions, RBAC, row/col selection, routing, redaction, fallback
+npm run smoke    # 56 assertions: intent, permissions, RBAC, row/col selection, routing, redaction, key pool, fallback
 npm run build    # production build
 ```
 
@@ -254,7 +273,7 @@ The smoke test is deterministic and offline. It verifies, among other things: In
 1. Push this folder to a GitHub repository (`git init` is already done; add your remote and push).
 2. In Vercel: **Add New → Project → import the repo** (root directory = this folder if you push the whole `internship-applications` folder).
 3. Add environment variables for Production/Preview:
-   - `GEMINI_API_KEY` (optional — omit and the demo still works with labelled simulations)
+   - `GEMINI_API_KEYS` (comma-separated pool — or a single `GEMINI_API_KEY`; optional, omit and the demo still works with labelled simulations)
    - `SESSION_SECRET` (long random string)
    - optional `GEMINI_FLASH_MODEL`, `GEMINI_PRO_MODEL`, `GEMINI_THINKING_LEVEL` (defaults: `gemini-3.5-flash-lite`, `gemini-4-hydrogen`, `low`)
 4. Deploy. No database or other services are required; the dataset is in code and each role's chat history lives in the visitor's browser (`localStorage`).
@@ -269,7 +288,7 @@ Notes for production:
 ## Verification done on this build
 
 - `npm run lint` (tsc strict): clean.
-- `npm run smoke`: 52/52 checks pass (includes permission-question intent + pipeline checks).
+- `npm run smoke`: 56/56 checks pass (includes permission-question intent, pipeline checks and key-pool parsing/dedupe).
 - `npm run build`: production build succeeds.
 - **Live Gemini checks with a real Google AI Studio free-tier key** (key kept only in `.env.local`, which is gitignored):
   - **Flash lane live:** Intern `What is my salary?` → routed to Flash → **live** `gemini-3.5-flash-lite` response ("your base salary is $48,000 with a $2,000 bonus… effective January 5, 2026", row r5), real usage 428 in / 49–63 out tokens (`estimated: false`), cost ≈ $0.00025–0.00029 per call, savings ≈ $0.0008 vs always-Pro-lane per call, audit `GEMINI_CALL` ok. Repeated calls succeed.
@@ -278,6 +297,9 @@ Notes for production:
   - **Redaction with a live model:** HR `List all employees with their emails` → live Flash response; the context contained only `[REDACTED:EMAIL]` / `[REDACTED:PHONE]`; the answer contained no raw email addresses.
   - **Literal Pro quota behaviour:** before switching the Pro lane to `gemini-4-hydrogen`, the same CEO prompt routed to `gemini-pro-latest` (Gemini 3.1 Pro) returned `429 RESOURCE_EXHAUSTED … model: gemini-3.1-pro … limit: 0` on the free tier → transparently labelled **SIMULATED — Gemini quota exceeded** with the audit entry; cost/savings for that fallback flagged estimated. With `GEMINI_PRO_MODEL=gemini-pro-latest` on a billed project the same lane goes live.
   - With an intentionally invalid key: live call attempted → `400 API key not valid` → mapped to `auth_error` → labelled simulated fallback.
+  - **Multi-key failover (live):** pool `[invalid-key-one, real-key]` → key #1 failed (`auth_error`, HTTP 400) → loop moved to key #2 → live Flash answer succeeded; response carried `keyIndex: 2, keyCount: 2`, `keyAttempts: [{index: 1, ok: false, reason: 'auth_error'}]`; UI showed `🔑 key 2/2 · failover` badge + blue failover note; audit logged `GEMINI_KEY_FAIL` then `GEMINI_CALL … via key #2/2 (automatic failover) succeeded`.
+  - **All keys fail (live loop):** pool `[invalid-key-one, invalid-key-two]` → both keys attempted in order; response `live: false`, two `keyAttempts`; chat box showed the yellow card “All 2 Gemini API keys failed” with `Key #1 · Gemini rejected the API key — Gemini HTTP 400 INVALID_ARGUMENT …` and `Key #2 · …`; audit logged two `GEMINI_KEY_FAIL` + `GEMINI_FALLBACK (All 2 API keys failed …)`; simulated answer still returned from redacted rows.
+  - **Real key pool of 3 Google accounts** (mdaraf44@gmail.com, alancruse007@gmail.com, mdaraf26@gmail.com) verified with direct API calls; stored only in `.env.local` (gitignored) and Vercel env vars.
   - Model/token budget pitfall found and fixed: Hydrogen on `thinkingBudget: 0` burned all 1,200 output tokens thinking and returned no text (`MAX_TOKENS`); the client now sends `thinkingLevel: low`, allows 4,096 output tokens, and counts `thoughtsTokenCount` as billed output tokens.
 - Headless browser runs against the production server (Chromium, simulation mode unless noted):
   - Intern own salary: packet flow completes; Excel-style scan shows `A5 = SAL-004`, `C5 = 48,000`, blocked column E; FLASH chosen; simulated fallback clearly labelled; answer saved to Intern session.
@@ -299,4 +321,5 @@ Notes for production:
 - HITL approval gate is on the roadmap (a human-approval machine before high-risk actions) — current guardrails are RBAC, column masking, PII redaction, audit logging, rate limiting and transparent fallback.
 - Pricing constants are from Google's published standard paid-tier text prices (Dec 2026: Flash-Lite $0.30/$2.50, Gemini 4 Hydrogen $1.50/$7.50, Gemini 3.1 Pro $2.00/$12.00 per 1M tokens); update `lib/router.ts` if Google changes pricing or you switch default models. Free-tier calls cost $0 in reality, but the dashboard deliberately shows paid-tier list prices for Flash vs Pro-lane to make the routing economics comparable.
 - Google rotates model names often: the old `gemini-2.5-*` defaults now 404 for new keys, `gemini-pro-latest` has no free-tier quota, and free-tier limits are small for the Pro lane (20 requests/day, 5 RPM). The app surfaces all of these honestly (see live checks) and model names + thinking level are env-overridable.
+- Free-tier quotas apply per Google account/project. Adding more keys to `GEMINI_API_KEYS` multiplies the daily budget and gives automatic failover, but every key is tried sequentially for the same prompt, so latency grows when early keys are exhausted (each failed attempt is logged in the chat box and audit).
 - History and audit live in the visitor's browser (`localStorage`) — perfect for a demo, not multi-device; swap in a database + auth for production use.

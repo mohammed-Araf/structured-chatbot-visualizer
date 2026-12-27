@@ -481,8 +481,11 @@ export default function Observatory() {
         ) : health === 'error' ? (
           <span className="status-pill key-missing">🟡 Gemini status unavailable</span>
         ) : health.keyConfigured ? (
-          <span className="status-pill key-ok" title={`Flash: ${health.flashModel} · Pro: ${health.proModel}`}>
-            🟢 Gemini key configured
+          <span
+            className="status-pill key-ok"
+            title={`${health.keyCount} key(s) in the server pool, tried in order on any error · Flash: ${health.flashModel} · Pro: ${health.proModel}`}
+          >
+            🟢 {health.keyCount > 1 ? `${health.keyCount} Gemini keys configured · auto-failover` : 'Gemini key configured'}
           </span>
         ) : (
           <span

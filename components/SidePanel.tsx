@@ -141,7 +141,9 @@ export function SidePanel({ open, tab, onTab, onClose, session, role, health, on
               Price table (USD per 1M tokens): Flash ${health?.pricing.flashIn ?? 0.3} in / ${health?.pricing.flashOut ?? 2.5}{' '}
               out · Pro ${health?.pricing.proIn ?? 1.5} in / ${health?.pricing.proOut ?? 7.5} out. Models:{' '}
               <span className="mono-chip">{health?.flashModel ?? 'gemini-3.5-flash-lite'}</span>{' '}
-              <span className="mono-chip">{health?.proModel ?? 'gemini-4-hydrogen'}</span>
+              <span className="mono-chip">{health?.proModel ?? 'gemini-4-hydrogen'}</span>. API keys configured:{' '}
+              <b>{health?.keyCount ?? 0}</b>
+              {health && health.keyCount > 1 ? ' — on any error the next key is tried automatically; if every key fails the per-key results appear in the chat.' : ''}
             </div>
           </>
         ) : null}

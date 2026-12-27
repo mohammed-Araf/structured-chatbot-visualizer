@@ -204,6 +204,17 @@ export async function runPipeline(role: RoleId, rawPrompt: string): Promise<Pipe
   const model: ModelId = routing.model;
   const modelName = model === 'pro' ? names.pro : names.flash;
   const result = await callGemini({ model, system: SYSTEM_PROMPT, user: userPrompt });
+  const keyCount = result.keyCount;
+  const keyAttempts = result.attempts;
+
+  // Record every key that failed before the loop moved on (or all keys when none worked).
+  for (const a of result.attempts) {
+    addAudit(
+      'GEMINI_KEY_FAIL',
+      `Key #${a.index}/${keyCount} failed (${a.reason ? FALLBACK_LABEL[a.reason] : 'error'})${a.detail ? ` — ${a.detail}` : ''} → ${a.index < keyCount ? 'trying next key' : 'no keys left'}`,
+      'warn',
+    );
+  }
 
   let answer: string;
   let live: boolean;
@@ -224,20 +235,38 @@ export async function runPipeline(role: RoleId, rawPrompt: string): Promise<Pipe
       outputTokens = estimateTokens(result.text);
       estimated = true;
     }
+    const keyLabel =
+      keyCount > 1 ? ` via key #${result.keyIndex}/${keyCount}${result.keyIndex > 1 ? ' (automatic failover)' : ''}` : '';
     addAudit(
       'GEMINI_CALL',
-      `LIVE call to ${result.model} succeeded (HTTP ${result.httpStatus}) — ${inputTokens} input tokens, ${outputTokens} output tokens${estimated ? ' (token counts partly estimated)' : ''}`,
+      `LIVE call to ${result.model}${keyLabel} succeeded (HTTP ${result.httpStatus}) — ${inputTokens} input tokens, ${outputTokens} output tokens${estimated ? ' (token counts partly estimated)' : ''}`,
       'ok',
     );
   } else {
     live = false;
     fallbackReason = result.reason;
-    fallbackDetail = result.detail;
+    fallbackDetail =
+      keyCount > 1
+        ? `All ${keyCount} Gemini API keys failed — ${result.attempts
+            .map(
+              (a) =>
+                `key #${a.index}: ${a.reason ? FALLBACK_LABEL[a.reason] : 'error'}${a.detail ? ` (${a.detail})` : ''}`,
+            )
+            .join(' | ')}`
+        : result.detail;
     answer = simulateAnswer({ model, reason: result.reason, prompt, intent, persona, role, tables: redaction.tables });
     inputTokens = estimateTokens(SYSTEM_PROMPT + userPrompt);
     outputTokens = estimateTokens(answer);
     estimated = true;
-    addAudit('GEMINI_FALLBACK', `${FALLBACK_LABEL[result.reason]} — ${result.detail} → using transparent local simulation; UI labelled SIMULATED`, 'warn');
+    addAudit(
+      'GEMINI_FALLBACK',
+      keyCount > 1
+        ? `All ${keyCount} API keys failed (${result.attempts
+            .map((a) => `#${a.index} ${a.reason ? FALLBACK_LABEL[a.reason] : 'error'}`)
+            .join('; ')}) — using transparent local simulation; per-key results shown in the chat box`
+        : `${FALLBACK_LABEL[result.reason]} — ${result.detail} → using transparent local simulation; UI labelled SIMULATED`,
+      'warn',
+    );
   }
 
   const usage: Usage = {
@@ -275,6 +304,9 @@ export async function runPipeline(role: RoleId, rawPrompt: string): Promise<Pipe
     baselineProCost,
     savings,
     pricing: PRICING,
+    keyIndex: result.ok ? result.keyIndex : undefined,
+    keyCount,
+    keyAttempts,
     redactions: redaction.redactions,
     redactedContext: context,
     fetched,

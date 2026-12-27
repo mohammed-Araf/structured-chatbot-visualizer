@@ -1,12 +1,19 @@
-import type { FallbackReason, ModelId } from './types';
+import type { FallbackReason, KeyAttempt, ModelId } from './types';
 
 /**
  * Minimal server-side client for the Google Gemini API (Generative Language
- * REST API v1beta). The API key never leaves the server.
+ * REST API v1beta). API keys never leave the server.
+ *
+ * Multiple keys from different Google accounts / projects are supported:
+ * set GEMINI_API_KEYS to a comma-separated list (GEMINI_API_KEY still works
+ * for a single key). Keys are tried in order; ANY failure on one key (quota,
+ * rate limit, invalid key, overloaded, timeout, network, model error) moves
+ * on to the next key. If every key fails, the per-key results are reported
+ * back to the UI so the chat box can show exactly what happened.
  */
 
 export function getModelNames(): { flash: string; pro: string } {
-  // Defaults are models that Google's FREE tier lets this project test today:
+  // Defaults are models that Google's FREE tier lets a project test today:
   //   Flash lane: gemini-3.5-flash-lite (15 RPM / 500 RPD, fast)
   //   Pro lane:   gemini-4-hydrogen     (5 RPM / 20 RPD, frontier model)
   // (gemini-2.5-* now return 404 for new keys, and gemini-pro-latest has ZERO
@@ -33,8 +40,28 @@ function thinkingConfig(): Record<string, unknown> | null {
   return { thinkingLevel: 'low' };
 }
 
+/**
+ * Ordered, de-duplicated pool of API keys. `GEMINI_API_KEYS` (comma / newline /
+ * semicolon separated, for keys from different accounts) comes first, then the
+ * legacy single `GEMINI_API_KEY` if it is different.
+ */
+export function getApiKeys(): string[] {
+  const keys: string[] = [];
+  const add = (raw: string | undefined) => {
+    const k = raw?.trim();
+    if (k && !keys.includes(k)) keys.push(k);
+  };
+  for (const part of (process.env.GEMINI_API_KEYS ?? '').split(/[,\n;]+/)) add(part);
+  add(process.env.GEMINI_API_KEY);
+  return keys;
+}
+
+export function getApiKeyCount(): number {
+  return getApiKeys().length;
+}
+
 export function isKeyConfigured(): boolean {
-  return Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY.trim().length > 0);
+  return getApiKeys().length > 0;
 }
 
 export type GeminiResult =
@@ -45,13 +72,25 @@ export type GeminiResult =
       outputTokens: number;
       model: string;
       httpStatus: number;
+      /** 1-based index of the key that succeeded */
+      keyIndex: number;
+      keyCount: number;
+      /** Keys that failed before this one succeeded (empty if the first key worked) */
+      attempts: KeyAttempt[];
     }
   | {
       ok: false;
       reason: FallbackReason;
       detail: string;
       httpStatus?: number;
+      keyCount: number;
+      /** One entry per key tried (all of them when every key fails) */
+      attempts: KeyAttempt[];
     };
+
+type SingleKeyResult =
+  | { ok: true; text: string; inputTokens: number; outputTokens: number; model: string; httpStatus: number }
+  | { ok: false; reason: FallbackReason; detail: string; httpStatus?: number };
 
 export { FALLBACK_LABEL } from './router';
 
@@ -62,27 +101,16 @@ function compactDetail(text: string, max = 240): string {
   return `${oneLine.slice(0, max - 1)}…`;
 }
 
-export async function callGemini(opts: {
-  model: ModelId;
-  system: string;
-  user: string;
-  timeoutMs?: number;
-}): Promise<GeminiResult> {
-  const key = process.env.GEMINI_API_KEY?.trim();
-  if (!key) {
-    return {
-      ok: false,
-      reason: 'missing_key',
-      detail: 'GEMINI_API_KEY is not configured on the server.',
-    };
-  }
-
+async function callSingleKey(
+  key: string,
+  opts: { model: ModelId; system: string; user: string; timeoutMs: number },
+): Promise<SingleKeyResult> {
   const names = getModelNames();
   const modelName = opts.model === 'pro' ? names.pro : names.flash;
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelName)}:generateContent`;
 
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), opts.timeoutMs ?? 40000);
+  const timeout = setTimeout(() => controller.abort(), opts.timeoutMs);
   const thinking = thinkingConfig();
   const generationConfig: Record<string, unknown> = {
     temperature: 0.3,
@@ -112,7 +140,7 @@ export async function callGemini(opts: {
     clearTimeout(timeout);
     const isAbort = err instanceof DOMException && err.name === 'AbortError';
     return isAbort
-      ? { ok: false, reason: 'timeout', detail: `No response from Gemini within ${Math.round((opts.timeoutMs ?? 40000) / 1000)}s.` }
+      ? { ok: false, reason: 'timeout', detail: `No response from Gemini within ${Math.round(opts.timeoutMs / 1000)}s.` }
       : { ok: false, reason: 'network_error', detail: `Network error contacting Gemini: ${err instanceof Error ? err.message : String(err)}` };
   }
   clearTimeout(timeout);
@@ -203,6 +231,65 @@ export async function callGemini(opts: {
     outputTokens: (data.usageMetadata?.candidatesTokenCount ?? 0) + thoughts,
     model: modelName,
     httpStatus: res.status,
+  };
+}
+
+/**
+ * Call Gemini, looping through the key pool until one succeeds. Every failure
+ * is recorded per key; the caller receives the full attempt list either way.
+ */
+export async function callGemini(opts: {
+  model: ModelId;
+  system: string;
+  user: string;
+  timeoutMs?: number;
+}): Promise<GeminiResult> {
+  const keys = getApiKeys();
+  const keyCount = keys.length;
+  if (keyCount === 0) {
+    return {
+      ok: false,
+      reason: 'missing_key',
+      detail: 'No Gemini API key is configured on the server (set GEMINI_API_KEYS or GEMINI_API_KEY).',
+      keyCount: 0,
+      attempts: [],
+    };
+  }
+
+  // With several keys, keep each attempt short enough that trying all of them
+  // stays inside the function timeout (60 s); a single key keeps the full 40 s.
+  const perKeyTimeoutMs =
+    opts.timeoutMs ?? (keyCount > 1 ? Math.max(12000, Math.min(30000, Math.floor(50000 / keyCount))) : 40000);
+
+  const attempts: KeyAttempt[] = [];
+  for (let i = 0; i < keys.length; i++) {
+    const r = await callSingleKey(keys[i], { model: opts.model, system: opts.system, user: opts.user, timeoutMs: perKeyTimeoutMs });
+    if (r.ok) {
+      return {
+        ok: true,
+        text: r.text,
+        inputTokens: r.inputTokens,
+        outputTokens: r.outputTokens,
+        model: r.model,
+        httpStatus: r.httpStatus,
+        keyIndex: i + 1,
+        keyCount,
+        attempts,
+      };
+    }
+    attempts.push({ index: i + 1, ok: false, reason: r.reason, detail: r.detail });
+    // Any error on this key → continue the loop with the next key.
+  }
+
+  const last = attempts[attempts.length - 1];
+  return {
+    ok: false,
+    // With multiple keys, prefer a quota/auth reason if any key reported one,
+    // otherwise the last failure; the chat box always lists every attempt.
+    reason: attempts.find((a) => a.reason === 'quota_exceeded')?.reason ?? last.reason ?? 'model_error',
+    detail: last.detail ?? 'All Gemini API keys failed.',
+    keyCount,
+    attempts,
   };
 }
 

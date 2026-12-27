@@ -2,6 +2,7 @@
  * Dev smoke test for the server-side pipeline logic (no network needed).
  * Run with: npm run smoke
  */
+import { getApiKeys } from '../lib/gemini';
 import { parseIntent } from '../lib/intent';
 import { evaluateRbac, rolePersona } from '../lib/rbac';
 import { routeModel } from '../lib/router';
@@ -111,8 +112,38 @@ console.log('— Routing —');
   check('plain "show all salaries" with 18 rows routes to Flash', r3.model === 'flash', JSON.stringify(r3.reasons));
 }
 
+console.log('— API key pool (multiple accounts → ordered failover) —');
+{
+  const savedKeys = process.env.GEMINI_API_KEYS;
+  const savedKey = process.env.GEMINI_API_KEY;
+
+  process.env.GEMINI_API_KEYS = ' key-one , key-two; key-one\nkey-three ';
+  process.env.GEMINI_API_KEY = 'key-four';
+  const pool = getApiKeys();
+  check(
+    'key pool parses GEMINI_API_KEYS, dedupes, then appends GEMINI_API_KEY',
+    pool.length === 4 && pool[0] === 'key-one' && pool[1] === 'key-two' && pool[2] === 'key-three' && pool[3] === 'key-four',
+    JSON.stringify(pool),
+  );
+  process.env.GEMINI_API_KEYS = ' key-one , key-one ';
+  process.env.GEMINI_API_KEY = 'key-one';
+  check('duplicate keys collapse to one entry', getApiKeys().length === 1, JSON.stringify(getApiKeys()));
+  delete process.env.GEMINI_API_KEYS;
+  process.env.GEMINI_API_KEY = '';
+  check('empty configuration yields an empty pool', getApiKeys().length === 0);
+
+  if (savedKeys === undefined) delete process.env.GEMINI_API_KEYS;
+  else process.env.GEMINI_API_KEYS = savedKeys;
+  if (savedKey === undefined) delete process.env.GEMINI_API_KEY;
+  else process.env.GEMINI_API_KEY = savedKey;
+}
+
 async function pipelineChecks() {
   console.log('— End-to-end pipeline (missing key → transparent fallback) —');
+  // Force deterministic offline checks even if keys are present in the shell env.
+  const savedEnvPool = process.env.GEMINI_API_KEYS;
+  const savedEnvKey = process.env.GEMINI_API_KEY;
+  delete process.env.GEMINI_API_KEYS;
   delete process.env.GEMINI_API_KEY;
   const denied = await runPipeline('intern', 'Show all salaries');
   check('intern all salaries is denied with no model call', denied.denied && !denied.model && denied.audit.some((a) => a.outcome === 'deny'));
@@ -120,6 +151,11 @@ async function pipelineChecks() {
 
   const own = await runPipeline('intern', 'What is my salary?');
   check('intern own salary allowed, flash, fallback live=false', !own.denied && own.model === 'flash' && own.live === false && own.fallbackReason === 'missing_key');
+  check(
+    'missing key reports keyCount 0 and no key attempts',
+    own.keyCount === 0 && Array.isArray(own.keyAttempts) && own.keyAttempts.length === 0,
+    JSON.stringify({ keyCount: own.keyCount, keyAttempts: own.keyAttempts }),
+  );
   check('fallback answer says simulated', /Simulated/.test(own.answer), own.answer);
   check('cost + savings computed', typeof own.cost === 'number' && typeof own.savings === 'number' && (own.savings ?? 0) > 0, JSON.stringify({ cost: own.cost, base: own.baselineProCost, savings: own.savings }));
   check('redacted context has no raw email', Boolean(own.fetched && own.fetched.length === 1 && !JSON.stringify(own.redactedContext ?? '').includes('@lumoraliving')));
@@ -165,6 +201,12 @@ async function pipelineChecks() {
     'HR access answer mentions salaries/employees readable and strategy blocked',
     /Salaries|salaries/.test(permHr.answer) && /strategy_docs/.test(permHr.answer) && /Blocked tables/.test(permHr.answer),
   );
+
+  // restore caller env
+  if (savedEnvPool === undefined) delete process.env.GEMINI_API_KEYS;
+  else process.env.GEMINI_API_KEYS = savedEnvPool;
+  if (savedEnvKey === undefined) delete process.env.GEMINI_API_KEY;
+  else process.env.GEMINI_API_KEY = savedEnvKey;
 }
 
 pipelineChecks().then(() => {

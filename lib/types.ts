@@ -215,6 +215,15 @@ export interface FetchedTable {
   rows: AccessRow[];
 }
 
+/** Result of trying one API key from the server-side key pool. */
+export interface KeyAttempt {
+  /** 1-based position of the key in the pool (the key value itself is never sent to the client) */
+  index: number;
+  ok: boolean;
+  reason?: FallbackReason;
+  detail?: string;
+}
+
 export interface PipelineResult {
   id: string;
   createdAt: string;
@@ -242,6 +251,11 @@ export interface PipelineResult {
   baselineProCost?: number;
   savings?: number;
   pricing?: PricingTable;
+  /** Which key in the pool answered (1-based) and how many keys are configured */
+  keyIndex?: number;
+  keyCount?: number;
+  /** Failed attempts before the successful key, or every key attempted when all failed */
+  keyAttempts?: KeyAttempt[];
   redactions?: RedactionItem[];
   redactedContext?: string;
   fetched?: FetchedTable[];
@@ -250,6 +264,7 @@ export interface PipelineResult {
 
 export interface HealthResult {
   keyConfigured: boolean;
+  keyCount: number;
   flashModel: string;
   proModel: string;
   pricing: PricingTable;

@@ -120,6 +120,15 @@ function AssistantBubble({ msg }: { msg: ChatMessage }) {
                 ◐ SIMULATED — {r.fallbackReason ? FALLBACK_LABEL[r.fallbackReason] : 'fallback'}
               </span>
             )}
+            {r.keyCount && r.keyCount > 1 && r.keyIndex ? (
+              <span
+                className="badge sky"
+                title={`Answered with API key #${r.keyIndex} of ${r.keyCount} configured keys`}
+              >
+                🔑 key {r.keyIndex}/{r.keyCount}
+                {r.keyIndex > 1 ? ' · failover' : ''}
+              </span>
+            ) : null}
             {r.usage ? (
               <span className="badge sky">
                 {fmtInt(r.usage.inputTokens)} in / {fmtInt(r.usage.outputTokens)} out{r.usage.estimated ? ' (est.)' : ''}
@@ -136,11 +145,36 @@ function AssistantBubble({ msg }: { msg: ChatMessage }) {
         )}
         <span className="badge">{fmtTime(r.createdAt)}</span>
       </div>
-      {!r.denied && r.live === false ? (
+      {!r.denied && r.live === false && (r.keyAttempts?.length ?? 0) > 1 ? (
+        <div className="key-attempts">
+          <div className="key-attempts-title">
+            🔑 All {r.keyAttempts!.length} Gemini API keys failed — showing a simulated answer
+          </div>
+          {r.keyAttempts!.map((a) => (
+            <div key={a.index} className="key-attempt-row">
+              <b>Key #{a.index}</b> · {a.reason ? FALLBACK_LABEL[a.reason] : 'error'}
+              {a.detail ? <span> — {a.detail}</span> : null}
+            </div>
+          ))}
+          <div className="key-attempts-foot">
+            No key produced an answer, so this reply is a deterministic local simulation built only from the data rows
+            the model would have received (redacted).
+          </div>
+        </div>
+      ) : !r.denied && r.live === false ? (
         <div className="sim-note">
           ⚠️ Live Gemini was not used: <b>{r.fallbackReason ? FALLBACK_LABEL[r.fallbackReason] : 'unavailable'}</b>
           {r.fallbackDetail ? ` — ${r.fallbackDetail}` : ''}. This answer is a deterministic local simulation built from the
           redacted rows; no external API call succeeded.
+        </div>
+      ) : null}
+      {!r.denied && r.live && (r.keyAttempts?.length ?? 0) > 0 ? (
+        <div className="failover-note">
+          🔑 Key failover:{' '}
+          {r.keyAttempts!
+            .map((a) => `key #${a.index} failed (${a.reason ? FALLBACK_LABEL[a.reason] : 'error'})`)
+            .join(', ')}{' '}
+          → answered live with <b>key #{r.keyIndex}/{r.keyCount}</b>.
         </div>
       ) : null}
     </div>

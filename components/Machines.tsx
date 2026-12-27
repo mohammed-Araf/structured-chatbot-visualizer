@@ -463,11 +463,22 @@ export function ModelMachine({
 
   let pill = (
     <span className={`live-pill ${health?.keyConfigured ? 'live' : 'sim'}`}>
-      {health?.keyConfigured ? 'KEY CONFIGURED' : 'NO KEY · SIM'}
+      {health?.keyConfigured
+        ? health.keyCount > 1
+          ? `${health.keyCount} KEYS · FAILOVER`
+          : 'KEY CONFIGURED'
+        : 'NO KEY · SIM'}
     </span>
   );
   if (matched && (phase === 'thinking' || phase === 'replied' || phase === 'sent')) {
-    pill = live ? <span className="live-pill live">● LIVE GEMINI</span> : <span className="live-pill sim">◐ SIMULATED</span>;
+    pill = live ? (
+      <span className="live-pill live">
+        ● LIVE GEMINI
+        {result?.keyCount && result.keyCount > 1 && result.keyIndex ? ` · KEY ${result.keyIndex}/${result.keyCount}` : ''}
+      </span>
+    ) : (
+      <span className="live-pill sim">◐ SIMULATED</span>
+    );
   }
 
   return (
