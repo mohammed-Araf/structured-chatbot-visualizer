@@ -1,5 +1,5 @@
 import { getTable } from './data';
-import { callGemini, FALLBACK_LABEL, getModelNames } from './gemini';
+import { callGemini, FALLBACK_LABEL, getModelNames, getProFallbackModel } from './gemini';
 import { parseIntent } from './intent';
 import { buildContext, estimateTokens, redactForExternal } from './redact';
 import { computeCost, PRICING, routeModel } from './router';
@@ -210,12 +210,24 @@ export async function runPipeline(role: RoleId, rawPrompt: string): Promise<Pipe
   const keyAttempts = result.attempts;
 
   // Record every failed attempt (key + model + reason) before the loop moved on,
-  // or all of them when nothing worked.
+  // or all of them when nothing worked. Mirror the loop's routing decision so the
+  // "next step" in the audit is accurate:
+  //   - key-level error, or any error on the last model in the chain → next key
+  //   - model-level error on a non-final model (Pro primary) → switch model
+  const proFallbackModel = model === 'pro' ? getProFallbackModel() : null;
+  const modelChain =
+    model === 'pro' && proFallbackModel && proFallbackModel !== primaryModel
+      ? [primaryModel, proFallbackModel]
+      : [primaryModel];
+  const lastModelInChain = modelChain[modelChain.length - 1];
   result.attempts.forEach((a, idx) => {
     const keyLevel =
       a.reason === 'quota_exceeded' || a.reason === 'rate_limited' || a.reason === 'auth_error' || a.reason === 'network_error';
-    const isLast = idx === result.attempts.length - 1;
-    const nextStep = isLast && !result.ok ? 'no options left' : keyLevel ? 'trying next key' : 'switching model';
+    const attemptModel = a.model ?? primaryModel;
+    const isLastModel = attemptModel === lastModelInChain;
+    const isLastAttempt = idx === result.attempts.length - 1;
+    const nextStep =
+      isLastAttempt && !result.ok ? 'no options left' : keyLevel || isLastModel ? 'trying next key' : 'switching model';
     addAudit(
       'GEMINI_KEY_FAIL',
       `Key #${a.index}/${keyCount}${a.model ? ` · ${a.model}` : ''} failed (${a.reason ? FALLBACK_LABEL[a.reason] : 'error'})${a.detail ? ` — ${a.detail}` : ''} → ${nextStep}`,

@@ -273,11 +273,14 @@ function isKeyLevelError(reason: FallbackReason): boolean {
  *     that just makes the demo feel stuck.
  *   - KEY-level errors (quota, rate limit, invalid key, network) → next API key
  *     in the pool, same model. Each account/project has its own quota.
- *   - MODEL-level errors (timeout, overloaded, model error) → next model in the
- *     lane's chain: for the Pro lane that is the fast fallback model
- *     (GEMINI_PRO_FALLBACK_MODEL, default gemini-3.5-flash-lite), starting again
- *     from key #1 — its quotas are separate, and the UI reports the exact model
- *     that actually answered.
+ *   - MODEL-level errors (timeout, overloaded, model error) on the primary →
+ *     next model in the lane's chain: for the Pro lane that is the fast fallback
+ *     model (GEMINI_PRO_FALLBACK_MODEL, default gemini-3.5-flash-lite), starting
+ *     again from key #1 — its quotas are separate, and the UI reports the exact
+ *     model that actually answered.
+ *   - On the LAST model in the chain, every error rotates to the next key
+ *     (a transient 503 / timeout can clear on another account/project); the
+ *     Flash lane is a single-model chain, so it is simply "any error → next key".
  *   - The whole loop stays inside GEMINI_TOTAL_BUDGET_MS (default 34 s), which
  *     keeps Vercel's free Hobby plan (60 s function limit) and the browser
  *     waiting state comfortable even when every key/model fails.
@@ -346,8 +349,12 @@ export async function callGemini(opts: {
     lastHttpStatus = r.httpStatus;
     attempts.push({ index: keyIdx + 1, ok: false, reason: r.reason, detail: r.detail, model: modelName });
 
-    if (isKeyLevelError(r.reason)) {
-      // Key/account problem → next key, same model.
+    const isLastModel = modelIdx === targets.length - 1;
+    if (isKeyLevelError(r.reason) || isLastModel) {
+      // Key/account problem → next key, same model. On the LAST model of the
+      // chain we also rotate keys for model-level errors (overloaded/timeout):
+      // a transient 503 can clear on another account/project, and for the Flash
+      // lane (single model) this is exactly "any error → next key".
       keyIdx += 1;
       if (keyIdx >= keys.length) {
         // Every key failed on this model → move to the next model (separate quotas).
@@ -355,8 +362,9 @@ export async function callGemini(opts: {
         keyIdx = 0;
       }
     } else {
-      // Model problem (timeout / overloaded / model error) → another key would
-      // hit the same slow or broken model, so switch to the next model instead.
+      // Primary model problem (timeout / overloaded / model error) → another key
+      // would hit the same slow or broken frontier model, so switch to the
+      // fallback model instead (starting again from key #1).
       modelIdx += 1;
       keyIdx = 0;
     }
