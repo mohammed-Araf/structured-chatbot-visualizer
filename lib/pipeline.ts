@@ -3,7 +3,7 @@ import { callGemini, FALLBACK_LABEL, getModelNames } from './gemini';
 import { parseIntent } from './intent';
 import { buildContext, estimateTokens, redactForExternal } from './redact';
 import { computeCost, PRICING, routeModel } from './router';
-import { ROLES, evaluateRbac } from './rbac';
+import { ROLES, evaluateRbac, permissionPolicyText } from './rbac';
 import { simulateAnswer } from './simulate';
 import type {
   AuditEntry,
@@ -20,7 +20,8 @@ Follow these rules strictly:
 1. For any question about the company, use ONLY the COMPANY CONTEXT rows supplied in the user message. Never invent rows, numbers, names or emails.
 2. If a value is missing from the context (for example a column withheld by RBAC or a value masked as [REDACTED:*]), say it is not available to this role. Never guess or reconstruct redacted PII.
 3. Be concise and direct: 2–6 short sentences or a compact bulleted list. Quote the specific values (and row IDs when helpful).
-4. If no COMPANY CONTEXT is supplied, answer the question briefly and generally; do not claim any company facts.`;
+4. If the context is a ROLE ACCESS POLICY block (the user asked what they can access), explain the session role's own permissions from that block in plain language: which tables, row scopes and column limits apply to their role, what is blocked, and that PII is masked before reaching you. Do not invent extra access and do not list data rows (none were retrieved).
+5. If no context is supplied at all, answer the question briefly and generally; do not claim any company facts.`;
 
 function buildUserPrompt(opts: {
   roleLabel: string;
@@ -81,7 +82,11 @@ export async function runPipeline(role: RoleId, rawPrompt: string): Promise<Pipe
   addAudit('SESSION_VERIFIED', `Signed httpOnly session cookie verified — role=${meta.label}, persona=${persona.name} (${persona.employeeId})`, 'ok');
   addAudit(
     'INTENT',
-    intent.kind === 'data' ? `Prompt parsed → ${intent.description}` : 'No company data requested → general question',
+    intent.kind === 'data'
+      ? `Prompt parsed → ${intent.description}`
+      : intent.kind === 'permissions'
+        ? 'Permission question → explain the session role’s own RBAC access (no table rows requested)'
+        : 'No company data requested → general question',
     'info',
   );
 
@@ -95,6 +100,8 @@ export async function runPipeline(role: RoleId, rawPrompt: string): Promise<Pipe
         check.allowed ? 'ok' : 'deny',
       );
     }
+  } else if (intent.kind === 'permissions') {
+    addAudit('RBAC_CHECK', 'Own access policy lookup — allowed for the session role; no table rows requested, no denial possible', 'ok');
   } else {
     addAudit('RBAC_CHECK', 'Skipped — the question does not ask for database rows', 'ok');
   }
@@ -160,14 +167,26 @@ export async function runPipeline(role: RoleId, rawPrompt: string): Promise<Pipe
     addAudit('PII_REDACT', `Masked ${redaction.totalRedacted} PII value(s) before external transfer: ${summary}`, 'ok');
   } else if (intent.kind === 'data') {
     addAudit('PII_REDACT', 'No PII columns present in the permitted rows — 0 values needed masking', 'ok');
+  } else if (intent.kind === 'permissions') {
+    addAudit('PII_REDACT', 'No rows attached — only the policy text is sent externally (0 PII values)', 'ok');
   }
 
   const rowCount = redaction.tables.reduce((s, t) => s + t.rows.length, 0);
-  const context = buildContext(redaction.tables, {
+  let context = buildContext(redaction.tables, {
     roleLabel: meta.label,
     persona,
     policyNote: rbac.checks.length ? rbac.checks.map((c) => c.policyText).join(' | ') : 'no rows requested',
   });
+  if (intent.kind === 'permissions') {
+    // No table rows: the "context" is the session role's own RBAC matrix.
+    const policy = permissionPolicyText(role);
+    context = policy.text;
+    addAudit(
+      'POLICY_LOOKUP',
+      `Loaded RBAC policy for ${meta.label}: ${policy.readableTables} readable table(s), ${policy.blockedTables} blocked table(s)${policy.columnBlocked.length ? `, column blocks: ${policy.columnBlocked.join('; ')}` : ''} — no database rows were read`,
+      'ok',
+    );
+  }
 
   // --- Model router ----------------------------------------------------------
   const routing = routeModel(prompt, intent, rowCount);
@@ -214,7 +233,7 @@ export async function runPipeline(role: RoleId, rawPrompt: string): Promise<Pipe
     live = false;
     fallbackReason = result.reason;
     fallbackDetail = result.detail;
-    answer = simulateAnswer({ model, reason: result.reason, prompt, intent, persona, tables: redaction.tables });
+    answer = simulateAnswer({ model, reason: result.reason, prompt, intent, persona, role, tables: redaction.tables });
     inputTokens = estimateTokens(SYSTEM_PROMPT + userPrompt);
     outputTokens = estimateTokens(answer);
     estimated = true;

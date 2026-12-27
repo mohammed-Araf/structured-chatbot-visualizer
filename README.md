@@ -36,15 +36,16 @@ Every step is real code, not a mock-up: the gateway really checks permissions be
 
 1. **Pick a role** on the left card. Each role is its own session with its own chat history, its own signed httpOnly session cookie, its own persona and its own permissions. Switching role switches session — you cannot carry one role's access into another.
 2. **Send a prompt** (or tap a role preset). A packet rides the pipes; the camera follows the active machine; use the playback bar to **pause, step forward/backward, scrub, change speed, restart, skip to end or toggle camera follow**.
-3. **Watch the RBAC decision at the gateway**:
+3. **Ask what you can access** — e.g. *"What access do I have in the database to look at?"* or *"Show me my permissions"*. This is a **permission question**: no table rows are read; the backend attaches the session role's own RBAC matrix (readable tables, row scopes, blocked columns, blocked tables) to the prompt, and the model explains it. The flash answer lists exactly what that role may read and what is blocked. Prompts naming specific data (e.g. *"Can I see the CEO's salary?"*) still go through the normal data path and are allowed/denied by RBAC.
+4. **Watch the RBAC decision at the gateway**:
    - Intern → *"What is my salary?"* → **ALLOWED**, only row 5 of `salaries` is opened, and the `stock_value` column (E) is blocked because Interns may not read equity.
    - Intern → *"Show all salaries"* or *"What is the CEO's salary?"* → **DENIED at the gateway** before any database read. The packet turns red, the requested rows are hatched but never read, the table shows `ACCESS DENIED`, and no model is called ($0.00).
    - CEO → *"Show all salaries"* → all 18 rows are swept cell by cell and returned.
-4. **Watch the database fetch like Excel**: the camera flies to the real table on the canvas; a selection box starts at the first cell of a matched row, sweeps across columns, reads the next row, and a floating badge shows the exact cell reference and value being read (e.g. `C5 = 48,000`). Completed rows are highlighted and then *sucked* up the pipe as a data packet. Column-level blocks are hatched and labelled (e.g. `🔒 stock_value blocked`). Sequential fetches (e.g. online orders then offline orders) run one after another.
-5. **Watch PII redaction**: HR can read employee emails internally, but the Context Builder replaces every PII value with tokens (`[REDACTED:EMAIL]`, `[REDACTED:PHONE]`) before the context leaves our servers. The redacted context is what the model receives.
-6. **Watch the router decide**: a deterministic complexity score (visible signals + threshold) swings the gauge to **Flash** for simple prompts (e.g. *"What is my salary?"*, score −1) or **Pro** for analytical / multi-part prompts (e.g. *"Compare online vs offline orders and analyze which channel performs better"*). Tokens, actual cost, always-Pro baseline and savings are shown on every answer.
-7. **Explore the full database** on the canvas — 10 tables, 144 rows, 92 columns, drawn as real spreadsheets with cell references. Use the **🌍 World** button to fit everything, or click any table in **Audit · usage · DB → Database** to fly to it and zoom in.
-8. **Open `📜 Audit · usage · DB`** (top-right) for:
+5. **Watch the database fetch like Excel**: the camera flies to the real table on the canvas; a selection box starts at the first cell of a matched row, sweeps across columns, reads the next row, and a floating badge shows the exact cell reference and value being read (e.g. `C5 = 48,000`). Completed rows are highlighted and then *sucked* up the pipe as a data packet. Column-level blocks are hatched and labelled (e.g. `🔒 stock_value blocked`). Sequential fetches (e.g. online orders then offline orders) run one after another.
+6. **Watch PII redaction**: HR can read employee emails internally, but the Context Builder replaces every PII value with tokens (`[REDACTED:EMAIL]`, `[REDACTED:PHONE]`) before the context leaves our servers. The redacted context is what the model receives.
+7. **Watch the router decide**: a deterministic complexity score (visible signals + threshold) swings the gauge to **Flash** for simple prompts (e.g. *"What is my salary?"*, score −1) or **Pro** for analytical / multi-part prompts (e.g. *"Compare online vs offline orders and analyze which channel performs better"*). Tokens, actual cost, always-Pro baseline and savings are shown on every answer.
+8. **Explore the full database** on the canvas — 10 tables, 144 rows, 92 columns, drawn as real spreadsheets with cell references. Use the **🌍 World** button to fit everything, or click any table in **Audit · usage · DB → Database** to fly to it and zoom in.
+9. **Open `📜 Audit · usage · DB`** (top-right) for:
    - **Audit**: every auth, RBAC allow/deny, DB read, redaction, route, model call and fallback for the current role's session.
    - **Usage**: cumulative savings vs always-Pro, spend, live vs simulated calls, PII values masked, denied requests, last routing breakdown and the price table.
    - **Database**: all tables with sensitivity labels, click-to-zoom, and the current role's permission matrix.
@@ -142,6 +143,7 @@ Even when a role may read PII columns, those values are redacted before reaching
 | CEO | `Show all salaries` | Allowed · all 18 rows · Flash (simple request) |
 | CEO | `Compare online vs offline orders and analyze which channel performs better` | Allowed · sequential fetch of both order tables (40 rows) · **Pro** (score ≥ 2) |
 | CEO | `Summarize our strategy docs` | Allowed · 8 docs · **Pro** |
+| Any | `What access do I have in the database to look at?` | **Permission question** · no table rows read · backend attaches that role's RBAC matrix (readable tables, row scopes, blocked columns/tables) · Flash · audit `POLICY_LOOKUP` |
 | Any | `Explain what model routing is in simple terms` | General question · no DB fetch, no RBAC table check · Flash |
 
 ---
@@ -194,8 +196,8 @@ components/
 lib/
   types.ts                 shared types
   data.ts                  synthetic Lumora Living dataset + table metadata
-  intent.ts                deterministic prompt → (tables, row request) parser
-  rbac.ts                  role policies, row scopes, column lists, evaluateRbac()
+  intent.ts                deterministic prompt → (tables, row request) parser + permission-question detector
+  rbac.ts                  role policies, row scopes, column lists, evaluateRbac(), permissionPolicyText()
   redact.ts                PII tokenisation + context serialisation
   router.ts                routing heuristic + pricing + cost/savings math
   gemini.ts                server-side Gemini REST client + error mapping
@@ -239,7 +241,7 @@ Get a key at <https://aistudio.google.com/apikey>. The key is only ever read on 
 
 ```bash
 npm run lint     # TypeScript strict type-check
-npm run smoke    # 41 assertions: intent, RBAC, row/col selection, routing, redaction, fallback
+npm run smoke    # 52 assertions: intent, permissions, RBAC, row/col selection, routing, redaction, fallback
 npm run build    # production build
 ```
 
@@ -267,11 +269,12 @@ Notes for production:
 ## Verification done on this build
 
 - `npm run lint` (tsc strict): clean.
-- `npm run smoke`: 41/41 checks pass.
+- `npm run smoke`: 52/52 checks pass (includes permission-question intent + pipeline checks).
 - `npm run build`: production build succeeds.
 - **Live Gemini checks with a real Google AI Studio free-tier key** (key kept only in `.env.local`, which is gitignored):
   - **Flash lane live:** Intern `What is my salary?` → routed to Flash → **live** `gemini-3.5-flash-lite` response ("your base salary is $48,000 with a $2,000 bonus… effective January 5, 2026", row r5), real usage 428 in / 49–63 out tokens (`estimated: false`), cost ≈ $0.00025–0.00029 per call, savings ≈ $0.0008 vs always-Pro-lane per call, audit `GEMINI_CALL` ok. Repeated calls succeed.
   - **Pro lane live on the free tier:** CEO `Compare online vs offline orders and analyze which channel performs better` → routed to Pro → **live** `gemini-4-hydrogen` answer with real analysis ("Online generated $7,882.55 … vs Offline's $3,234.30 … AOV $358.30 vs $179.68 …"), real usage 3,152 in / 1,788–2,390 out tokens (including thinking tokens, `estimated: false`), cost ≈ $0.018–$0.023 per call at $1.50/$7.50, ~5–15 s latency with `thinkingLevel: low`, badge LIVE GEMINI + "Pro lane chosen — no Flash saving".
+  - **Permission question live:** Engineer `What access do I have in the database to look at?` → `permissions` intent → no rows read (`fetched: []`), backend attaches the Engineer RBAC matrix (prompt input 626 tokens) → live Flash answer listing readable tables/scopes (products + stores all rows; employees = Engineering dept only, 8/10 columns; salaries = own record E007, 7/8 columns), column blocks (`email`, `phone`, `stock_usd`), blocked tables (`customers`, `online_orders`, `offline_orders`, `finance_ledger`, `budgets`, `strategy_docs`), PII masking and gateway enforcement; audit `POLICY_LOOKUP` ok, no `DB_FETCH`.
   - **Redaction with a live model:** HR `List all employees with their emails` → live Flash response; the context contained only `[REDACTED:EMAIL]` / `[REDACTED:PHONE]`; the answer contained no raw email addresses.
   - **Literal Pro quota behaviour:** before switching the Pro lane to `gemini-4-hydrogen`, the same CEO prompt routed to `gemini-pro-latest` (Gemini 3.1 Pro) returned `429 RESOURCE_EXHAUSTED … model: gemini-3.1-pro … limit: 0` on the free tier → transparently labelled **SIMULATED — Gemini quota exceeded** with the audit entry; cost/savings for that fallback flagged estimated. With `GEMINI_PRO_MODEL=gemini-pro-latest` on a billed project the same lane goes live.
   - With an intentionally invalid key: live call attempted → `400 API key not valid` → mapped to `auth_error` → labelled simulated fallback.

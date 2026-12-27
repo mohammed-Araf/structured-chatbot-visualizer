@@ -58,6 +58,22 @@ for (const [role, prompt, expectTable, expectAllowed] of cases) {
   );
 }
 
+console.log('— Permission questions (own access, answered from RBAC matrix) —');
+{
+  const { intent } = parseIntent('What access do I have in the database to look at?', 'engineer');
+  check('engineer access question → permissions intent', intent.kind === 'permissions', JSON.stringify(intent));
+  const { intent: i2 } = parseIntent('What can I see in the database?', 'intern');
+  check('“What can I see in the database?” → permissions intent', i2.kind === 'permissions');
+  const { intent: i3 } = parseIntent('Show me my permissions', 'hr');
+  check('“Show me my permissions” → permissions intent', i3.kind === 'permissions');
+  const { intent: i3b } = parseIntent('Which tables can I access?', 'finance');
+  check('“Which tables can I access?” → permissions intent', i3b.kind === 'permissions');
+  const { intent: i4, rbac: rb4 } = evalPrompt('engineer', "Can I see the CEO's salary?");
+  check('specific data question stays a data request (engineer denied)', i4.kind === 'data' && i4.tables[0] === 'salaries' && !rb4.allowed);
+  const { intent: i5 } = parseIntent('What access do I have to customer emails?', 'engineer');
+  check('access question naming specific data stays a data request', i5.kind === 'data' && i5.tables[0] === 'customers');
+}
+
 console.log('— Row/column correctness —');
 {
   const { rbac } = evalPrompt('intern', 'What is my salary?');
@@ -120,6 +136,35 @@ async function pipelineChecks() {
 
   const general = await runPipeline('engineer', 'Explain what model routing is');
   check('general question has no DB fetch and routes', general.intent.kind === 'general' && general.rbac.checks.length === 0 && Boolean(general.model));
+
+  const perm = await runPipeline('engineer', 'What access do I have in the database to look at?');
+  check(
+    'permissions pipeline: allowed, no DB fetch, no RBAC table checks, Flash lane',
+    !perm.denied && perm.intent.kind === 'permissions' && (perm.fetched ?? []).length === 0 && perm.rbac.checks.length === 0 && perm.model === 'flash',
+    JSON.stringify({ denied: perm.denied, kind: perm.intent.kind, model: perm.model }),
+  );
+  check(
+    'permissions answer lists readable + blocked tables for Engineer',
+    /Access summary for Engineer/.test(perm.answer) &&
+      /employees/.test(perm.answer) &&
+      /products/.test(perm.answer) &&
+      /strategy_docs/.test(perm.answer) &&
+      /Blocked tables/.test(perm.answer),
+    perm.answer.slice(0, 260),
+  );
+  check(
+    'permissions context is the RBAC policy text, not database rows',
+    (perm.redactedContext ?? '').includes('ROLE ACCESS POLICY') && !(perm.redactedContext ?? '').includes('SAL-00'),
+  );
+  check(
+    'permissions audit has POLICY_LOOKUP and no DB_FETCH / no deny',
+    perm.audit.some((a) => a.action === 'POLICY_LOOKUP') && !perm.audit.some((a) => a.action === 'DB_FETCH') && !perm.audit.some((a) => a.outcome === 'deny'),
+  );
+  const permHr = await runPipeline('hr', 'What access do I have?');
+  check(
+    'HR access answer mentions salaries/employees readable and strategy blocked',
+    /Salaries|salaries/.test(permHr.answer) && /strategy_docs/.test(permHr.answer) && /Blocked tables/.test(permHr.answer),
+  );
 }
 
 pipelineChecks().then(() => {

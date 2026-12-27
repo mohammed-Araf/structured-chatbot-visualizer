@@ -99,7 +99,8 @@ export type RowRequest =
   | { kind: 'field'; field: string; value: string; label: string };
 
 export interface ParsedIntent {
-  kind: 'data' | 'general';
+  /** 'permissions' = the user asks what their role may access; answered from the RBAC matrix, no table rows. */
+  kind: 'data' | 'general' | 'permissions';
   tables: TableId[];
   rowRequest: RowRequest | null;
   description: string;
@@ -221,7 +222,7 @@ export interface PipelineResult {
   persona: Persona;
   prompt: string;
   intent: {
-    kind: 'data' | 'general';
+    kind: 'data' | 'general' | 'permissions';
     description: string;
     tables: TableId[];
     requestedLabel: string;

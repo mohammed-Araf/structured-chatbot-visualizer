@@ -1,7 +1,8 @@
 import { getEmployee } from './data';
-import { FALLBACK_LABEL } from './gemini';
+import { FALLBACK_LABEL } from './router';
+import { ROLES, policySummary } from './rbac';
 import type { RedactedTable } from './redact';
-import type { CellValue, FallbackReason, ModelId, ParsedIntent, Persona } from './types';
+import type { CellValue, FallbackReason, ModelId, ParsedIntent, Persona, RoleId } from './types';
 
 function num(v: CellValue | undefined): number {
   if (typeof v === 'number') return v;
@@ -231,16 +232,39 @@ function summarizeStrategy(t: RedactedTable): string {
   return lines.join('\n');
 }
 
+function summarizePermissions(role: RoleId, persona: Persona): string {
+  const meta = ROLES[role];
+  const pol = policySummary(role);
+  const readable = pol.filter((p) => p.access !== 'none');
+  const blocked = pol.filter((p) => p.access === 'none').map((p) => p.label);
+  const lines = [
+    `🔐 Access summary for ${meta.label} — ${persona.name} (${persona.employeeId}), ${persona.title}.`,
+    'This comes from the backend RBAC matrix for your session role — no database rows were read.',
+    '',
+    `You can read from ${readable.length} of ${pol.length} tables:`,
+  ];
+  for (const p of readable) lines.push(`  – ${p.icon} ${p.label} [${p.sensitivity}]: ${p.detail}`);
+  if (blocked.length) lines.push(`Blocked tables (no access at all): ${blocked.join(', ')}.`);
+  lines.push('Column-level blocks are listed above; PII columns (email/phone/name) are masked as [REDACTED:*] before anything is sent to Gemini.');
+  lines.push('Switching role switches session, cookie and permissions.');
+  return lines.join('\n');
+}
+
 export function simulateAnswer(opts: {
   model: ModelId;
   reason: FallbackReason;
   prompt: string;
   intent: ParsedIntent;
   persona: Persona;
+  role: RoleId;
   tables: RedactedTable[];
 }): string {
-  const { model, reason, intent, persona, tables } = opts;
+  const { model, reason, intent, persona, role, tables } = opts;
   const footer = `\n\n— Simulated answer (${FALLBACK_LABEL[reason]}); no live Gemini call was made.`;
+
+  if (intent.kind === 'permissions') {
+    return summarizePermissions(role, persona) + footer;
+  }
 
   if (intent.kind === 'general' || tables.length === 0) {
     return (

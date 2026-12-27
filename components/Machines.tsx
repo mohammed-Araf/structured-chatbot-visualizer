@@ -102,6 +102,7 @@ export function GatewayMachine({ phase, result, role }: { phase: GatewayPhase; r
   const deniedCheck = checks.find((c) => !c.allowed);
   const firstCheck = checks[0];
   const isGeneral = result ? result.intent.kind === 'general' : false;
+  const isPermissions = result ? result.intent.kind === 'permissions' : false;
 
   // Gate 1 — session authentication
   let authDot = 'idle';
@@ -132,6 +133,10 @@ export function GatewayMachine({ phase, result, role }: { phase: GatewayPhase; r
       rbacDot = 'deny';
       rbacText = `DENIED · ${deniedCheck.policyText}`;
       rbacCls = 'fail';
+    } else if (isPermissions) {
+      rbacDot = 'ok';
+      rbacText = 'own access lookup — answering from the RBAC matrix (no table rows)';
+      rbacCls = 'pass';
     } else if (isGeneral) {
       rbacDot = 'ok';
       rbacText = 'no table requested — RBAC not needed';
@@ -158,6 +163,12 @@ export function GatewayMachine({ phase, result, role }: { phase: GatewayPhase; r
           Requested “<b>{firstCheck.requestedLabel}</b>” → <b>{firstCheck.permittedCount} row(s)</b> returned ·{' '}
           {firstCheck.permittedColumns.length}/{firstCheck.colLetters.length} columns permitted
           {firstCheck.hiddenColumns.length > 0 ? ` · ${firstCheck.hiddenColumns.length} column(s) blocked` : ''}
+        </>
+      );
+    } else if (isPermissions) {
+      note = (
+        <>
+          No company rows requested — attaching <b>your role’s access policy</b> from the RBAC matrix instead.
         </>
       );
     } else {
@@ -245,7 +256,10 @@ export function ContextMachine({
     dbCls = 'busy';
   } else if (phase === 'pass') {
     dbDot = 'ok';
-    dbText = 'no retrieval needed (general question)';
+    dbText =
+      result?.intent.kind === 'permissions'
+        ? 'no table read — role access policy attached from the RBAC matrix'
+        : 'no retrieval needed (general question)';
     dbCls = 'pass';
   } else if (phase === 'redacting' || phase === 'sending' || phase === 'done') {
     dbDot = 'ok';
@@ -268,7 +282,12 @@ export function ContextMachine({
       piiCls = 'pass';
     } else {
       piiDot = 'ok';
-      piiText = rowCount > 0 ? 'no PII columns in the permitted rows (0 masked)' : 'nothing to redact';
+      piiText =
+        rowCount > 0
+          ? 'no PII columns in the permitted rows (0 masked)'
+          : result?.intent.kind === 'permissions'
+            ? 'no rows attached — only the access policy text is sent (0 PII)'
+            : 'nothing to redact';
       piiCls = 'pass';
     }
   }

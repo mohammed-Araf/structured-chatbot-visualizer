@@ -253,6 +253,34 @@ function buildRowRequest(
 
 const GENERAL_HINTS = /^(hi|hello|hey|help|what can you do|who are you|thanks|thank you)\b/i;
 
+/**
+ * Questions about the session role's OWN access ("What access do I have?",
+ * "What can I see in the database?", "Show my permissions"). These are
+ * answered from the RBAC permission matrix — no table rows are read.
+ * Prompts that name specific data (salary, customers, orders, …) are NOT
+ * permission questions; they go through the normal table request path so
+ * RBAC can allow or deny them properly.
+ */
+const SPECIFIC_DATA_WORDS =
+  /\b(salary|salaries|compensation|pay|bonus|stock|equity|customers?|orders?|ledger|budgets?|strategy|products?|stores?|employees?|staff|team'?s?|revenue|expenses?|emails?|phones?|finance|invoice|sales)\b/;
+
+const PERMISSION_PATTERNS: RegExp[] = [
+  /\b(my|role'?s?|own)\s+(access|permissions?|rights?|clearance)\b/,
+  /\bwhat\s+(access|permissions?|rights?|data|tables?|records?|information|info)\b[^?]{0,50}\b(do|does|can|could)\s+(i|my role|we)\b/,
+  /\bwhat\s+(can|may|could|am i (allowed|permitted|able) to)\s+(i|my role)?\s*(access|see|view|read|look at|query|browse|get)\b/,
+  /\b(which|what)\s+(tables?|data|datasets?|records?|information|info)\b[^?]{0,40}\b(can|may|do|does)\s+(i|my role)\b/,
+  /\bwhat\s+(access|permissions?)\b[^?]{0,30}\bhave\b/,
+  /\b(show|list|display|explain|tell me)\b[^?]{0,30}\b(my|role'?s?|own)\s+(access|permissions?|rights?)\b/,
+  /\b(am i|is my role)\s+(allowed|permitted|able)\s+to\s+(access|see|view|read)\b/,
+  /\bwhat\s+(am i|is my role)\s+(allowed|permitted|able)\b/,
+];
+
+export function looksLikePermissionQuestion(prompt: string): boolean {
+  const p = prompt.toLowerCase().replace(/\s+/g, ' ').trim();
+  if (!p || SPECIFIC_DATA_WORDS.test(p)) return false;
+  return PERMISSION_PATTERNS.some((re) => re.test(p));
+}
+
 export function parseIntent(prompt: string, role: RoleId): { intent: ParsedIntent; persona: Persona } {
   const persona = rolePersona(role);
   const p = prompt.toLowerCase().replace(/\s+/g, ' ').trim();
@@ -261,6 +289,18 @@ export function parseIntent(prompt: string, role: RoleId): { intent: ParsedInten
     return {
       persona,
       intent: { kind: 'general', tables: [], rowRequest: null, description: 'General question — no company data requested' },
+    };
+  }
+
+  if (looksLikePermissionQuestion(p)) {
+    return {
+      persona,
+      intent: {
+        kind: 'permissions',
+        tables: [],
+        rowRequest: null,
+        description: 'Explain the session role’s own RBAC access (no table rows requested)',
+      },
     };
   }
 

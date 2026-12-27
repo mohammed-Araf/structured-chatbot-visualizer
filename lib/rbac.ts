@@ -388,8 +388,15 @@ function evaluateTable(
 }
 
 export function evaluateRbac(role: RoleId, persona: Persona, intent: ParsedIntent): RbacResult {
-  if (intent.kind === 'general' || !intent.rowRequest || intent.tables.length === 0) {
-    return { allowed: true, checks: [], summary: 'No company data requested — no RBAC table check required.' };
+  if (intent.kind !== 'data' || !intent.rowRequest || intent.tables.length === 0) {
+    return {
+      allowed: true,
+      checks: [],
+      summary:
+        intent.kind === 'permissions'
+          ? 'Role policy lookup — explaining this session role’s own access matrix; no table rows requested.'
+          : 'No company data requested — no RBAC table check required.',
+    };
   }
   const checks = intent.tables.map((t) => evaluateTable(role, persona, t, intent.rowRequest as RowRequest));
   const allowed = checks.every((c) => c.allowed);
@@ -418,6 +425,67 @@ export function policySummary(role: RoleId): { table: TableId; label: string; ic
       detail: `${scopeDescription(access.scope, persona)} · ${colCount}/${table.columns.length} columns`,
     };
   });
+}
+
+/**
+ * Authoritative plain-text description of a role's RBAC policy, used ONLY when
+ * the user asks what they themselves may access ("What access do I have?").
+ * No company rows are read for this — the model explains the session role's
+ * own permission matrix and nothing else.
+ */
+export function permissionPolicyText(role: RoleId): {
+  text: string;
+  readableTables: number;
+  blockedTables: number;
+  columnBlocked: string[];
+} {
+  const meta = ROLES[role];
+  const persona = rolePersona(role);
+  const lines: string[] = [];
+  const columnBlocked: string[] = [];
+  let readable = 0;
+  let blocked = 0;
+
+  lines.push('ROLE ACCESS POLICY — the backend RBAC matrix for the current session (authoritative; not company data rows).');
+  lines.push(
+    `Role: ${meta.label} — persona ${persona.name} (${persona.employeeId}), ${persona.title}, ${persona.department} department.`,
+  );
+  lines.push(
+    'How it is enforced: the API Gateway checks this policy before any database read. A request outside the policy is denied before any row is touched, and no model call is made for denied requests.',
+  );
+  lines.push('Readable tables for this role:');
+
+  const blockedNames: string[] = [];
+  for (const id of Object.keys(TABLES) as TableId[]) {
+    const access = POLICIES[role][id];
+    const table = getTable(id);
+    if (!access || access.scope === 'none') {
+      blocked++;
+      blockedNames.push(table.label);
+      continue;
+    }
+    readable++;
+    const allowedKeys = access.columns === 'all' ? table.columns.map((c) => c.key) : access.columns;
+    const hidden = table.columns.filter((c) => !allowedKeys.includes(c.key)).map((c) => c.label);
+    if (hidden.length) columnBlocked.push(`${table.label}(${hidden.join(', ')})`);
+    const colInfo = hidden.length
+      ? `columns ${allowedKeys.length}/${table.columns.length} allowed — blocked columns: ${hidden.join(', ')}`
+      : `all ${table.columns.length} columns allowed`;
+    lines.push(`- ${table.label} [${table.sensitivity}]: row scope = ${scopeDescription(access.scope, persona)}; ${colInfo}`);
+  }
+  lines.push(`Blocked tables (no access at all): ${blockedNames.length ? blockedNames.join(', ') : 'none'}.`);
+  lines.push(
+    'Row-level rule: asking for rows outside the allowed scope is denied at the gateway (for example another employee’s salary, all company salaries without the right scope, or any blocked table).',
+  );
+  lines.push('Column-level rule: blocked columns are never returned by the database layer for this role.');
+  lines.push(
+    'PII rule: PII columns (employee email/phone; customer name/email/phone) are masked as [REDACTED:*] before any context is sent to Gemini, even when the role is allowed to read them.',
+  );
+  lines.push(
+    `Session separation: this policy applies only to the ${meta.label} session; switching role switches session, cookie and permissions.`,
+  );
+
+  return { text: lines.join('\n'), readableTables: readable, blockedTables: blocked, columnBlocked };
 }
 
 /** Case-insensitive lookup helper reused by the intent parser. */

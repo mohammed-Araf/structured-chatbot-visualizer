@@ -143,7 +143,15 @@ export function buildTimeline(result: PipelineResult): Timeline {
       });
     }
   } else {
-    add('pass_through', 900, 'No database retrieval needed for this question', 'context', { checkIndex: -1 });
+    add(
+      'pass_through',
+      900,
+      result.intent.kind === 'permissions'
+        ? 'No table rows requested — loading your role’s access policy from the RBAC matrix'
+        : 'No database retrieval needed for this question',
+      'context',
+      { checkIndex: -1 },
+    );
   }
 
   const redacted = result.redactions?.reduce((s, r) => s + r.count, 0) ?? 0;
