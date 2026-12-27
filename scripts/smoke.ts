@@ -1,0 +1,131 @@
+/**
+ * Dev smoke test for the server-side pipeline logic (no network needed).
+ * Run with: npm run smoke
+ */
+import { parseIntent } from '../lib/intent';
+import { evaluateRbac, rolePersona } from '../lib/rbac';
+import { routeModel } from '../lib/router';
+import { runPipeline } from '../lib/pipeline';
+import type { RoleId } from '../lib/types';
+
+let failures = 0;
+function check(name: string, cond: boolean, extra?: string) {
+  if (cond) {
+    console.log(`  ✓ ${name}`);
+  } else {
+    failures++;
+    console.log(`  ✗ ${name}${extra ? ` — ${extra}` : ''}`);
+  }
+}
+
+function evalPrompt(role: RoleId, prompt: string) {
+  const { intent, persona } = parseIntent(prompt, role);
+  const rbac = evaluateRbac(role, persona, intent);
+  const rows = rbac.checks.reduce((s, c) => s + c.permittedCount, 0);
+  return { intent, rbac, rows };
+}
+
+console.log('— Intent parsing —');
+const cases: [RoleId, string, string, boolean][] = [
+  ['intern', 'What is my salary?', 'salaries', true],
+  ['intern', 'Show all salaries', 'salaries', false],
+  ['intern', 'What is the CEO\'s salary?', 'salaries', false],
+  ['ceo', 'Show all salaries', 'salaries', true],
+  ['ceo', 'What is the CEO\'s salary?', 'salaries', true],
+  ['hr', 'List all employees with their emails', 'employees', true],
+  ['hr', 'Show me the company strategy', 'strategy_docs', false],
+  ['finance', 'Show the finance ledger', 'finance_ledger', true],
+  ['finance', 'Show customer emails', 'customers', true],
+  ['manager', 'What are my team\'s salaries?', 'salaries', true],
+  ['manager', 'Show my department budget', 'budgets', true],
+  ['manager', 'What is the CEO\'s salary?', 'salaries', false],
+  ['engineer', 'Show the Engineering team', 'employees', true],
+  ['engineer', 'What is my salary?', 'salaries', true],
+  ['engineer', 'List all products in stock', 'products', true],
+  ['intern', 'What is my manager\'s salary?', 'salaries', false],
+  ['ceo', 'Summarize our strategy docs', 'strategy_docs', true],
+  ['ceo', 'Compare online vs offline orders and analyze which channel performs better', 'online_orders+offline_orders', true],
+  ['ceo', 'What is our total revenue and marketing spend?', 'finance_ledger', true],
+  ['ceo', 'Show me all customer emails', 'customers', true],
+];
+for (const [role, prompt, expectTable, expectAllowed] of cases) {
+  const { intent, rbac, rows } = evalPrompt(role, prompt);
+  const tables = intent.tables.join('+');
+  check(
+    `${role}: “${prompt}” → ${expectTable} ${expectAllowed ? 'ALLOW' : 'DENY'}`,
+    tables === expectTable && rbac.allowed === expectAllowed,
+    `got tables=${tables} allowed=${rbac.allowed} rows=${rows} :: ${rbac.summary}`,
+  );
+}
+
+console.log('— Row/column correctness —');
+{
+  const { rbac } = evalPrompt('intern', 'What is my salary?');
+  const c = rbac.checks[0];
+  check('intern own salary returns exactly row 5', c.rows.length === 1 && c.rows[0].rowNumber === 5, JSON.stringify(c.rows));
+  check('intern salary hides stock_value column E', c.hiddenColumns.some((h) => h.colLetter === 'E' && h.key === 'stock_value'));
+  check('intern salary selection runs A–D and F–H in row 5', JSON.stringify(c.selection?.rows[0]) === JSON.stringify({ rowNumber: 5, runs: [{ startCol: 1, endCol: 4 }, { startCol: 6, endCol: 8 }] }), JSON.stringify(c.selection));
+}
+{
+  const { rbac } = evalPrompt('manager', "What are my team's salaries?");
+  const c = rbac.checks[0];
+  check('manager team salaries = 6 rows (self + 5 reports)', c.rows.length === 6, `rows=${c.rows.length} ${c.rows.map((r) => r.values.employee_id).join(',')}`);
+}
+{
+  const { rbac } = evalPrompt('finance', 'Show customer emails');
+  const c = rbac.checks[0];
+  check('finance customer columns hide name/email/phone at DB level', c.hiddenColumns.length === 3 && c.permittedColumns.length === 7, JSON.stringify(c.hiddenColumns));
+}
+{
+  const { rbac } = evalPrompt('hr', 'List all employees with their emails');
+  const c = rbac.checks[0];
+  check('HR sees all 18 employees incl. email column', c.rows.length === 18 && c.permittedColumns.includes('email'));
+}
+
+console.log('— Routing —');
+{
+  const simple = parseIntent('What is my salary?', 'intern');
+  const r1 = routeModel('What is my salary?', simple.intent, 1);
+  check('simple lookup routes to Flash', r1.model === 'flash', JSON.stringify(r1.reasons));
+  const complex = parseIntent('Compare online vs offline orders and analyze which channel performs better', 'ceo');
+  const r2 = routeModel('Compare online vs offline orders and analyze which channel performs better', complex.intent, 40);
+  check('analytical compare routes to Pro', r2.model === 'pro', JSON.stringify(r2.reasons));
+  const med = parseIntent('Show all salaries', 'ceo');
+  const r3 = routeModel('Show all salaries', med.intent, 18);
+  check('plain "show all salaries" with 18 rows routes to Flash', r3.model === 'flash', JSON.stringify(r3.reasons));
+}
+
+async function pipelineChecks() {
+  console.log('— End-to-end pipeline (missing key → transparent fallback) —');
+  delete process.env.GEMINI_API_KEY;
+  const denied = await runPipeline('intern', 'Show all salaries');
+  check('intern all salaries is denied with no model call', denied.denied && !denied.model && denied.audit.some((a) => a.outcome === 'deny'));
+  check('denial message explains why', /Access denied/.test(denied.answer) && /Row-level security/.test(denied.answer));
+
+  const own = await runPipeline('intern', 'What is my salary?');
+  check('intern own salary allowed, flash, fallback live=false', !own.denied && own.model === 'flash' && own.live === false && own.fallbackReason === 'missing_key');
+  check('fallback answer says simulated', /Simulated/.test(own.answer), own.answer);
+  check('cost + savings computed', typeof own.cost === 'number' && typeof own.savings === 'number' && (own.savings ?? 0) > 0, JSON.stringify({ cost: own.cost, base: own.baselineProCost, savings: own.savings }));
+  check('redacted context has no raw email', Boolean(own.fetched && own.fetched.length === 1 && !JSON.stringify(own.redactedContext ?? '').includes('@lumoraliving')));
+
+  const hr = await runPipeline('hr', 'List all employees with their emails');
+  check('HR employee emails are redacted before external transfer', (hr.redactions ?? []).some((r) => r.field === 'email' && r.count === 18), JSON.stringify(hr.redactions));
+  check('redacted context contains [REDACTED:EMAIL]', (hr.redactedContext ?? '').includes('[REDACTED:EMAIL]') && !(hr.redactedContext ?? '').includes('@lumoraliving'));
+
+  const ceo = await runPipeline('ceo', 'Show all salaries');
+  check('CEO all salaries allowed', !ceo.denied && ceo.fetched?.[0].rows.length === 18);
+
+  const strat = await runPipeline('hr', 'Show me the company strategy');
+  check('HR denied strategy at table level', strat.denied && strat.rbac.checks[0].deniedAt === 'table');
+
+  const general = await runPipeline('engineer', 'Explain what model routing is');
+  check('general question has no DB fetch and routes', general.intent.kind === 'general' && general.rbac.checks.length === 0 && Boolean(general.model));
+}
+
+pipelineChecks().then(() => {
+  if (failures > 0) {
+    console.error(`\n${failures} check(s) failed`);
+    process.exit(1);
+  }
+  console.log('\nAll smoke checks passed ✓');
+});

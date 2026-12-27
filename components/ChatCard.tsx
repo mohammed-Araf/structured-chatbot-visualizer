@@ -1,0 +1,285 @@
+'use client';
+
+import { useEffect, useRef, useState, type CSSProperties } from 'react';
+import { fmtCost, fmtInt, fmtTime } from '@/lib/format';
+import type { Player } from '@/lib/player';
+import { PRESETS } from '@/lib/presets';
+import { ROLE_ORDER, ROLES, rolePersona } from '@/lib/rbac';
+import { FALLBACK_LABEL } from '@/lib/router';
+import { segmentAt } from '@/lib/timeline';
+import type { ChatMessage, PipelineResult, RoleMeta, RoleId, RoleSession } from '@/lib/types';
+import { usePlayerVersion } from './usePlayer';
+
+export interface PendingRun {
+  prompt: string;
+  result: PipelineResult | null;
+  error?: string;
+}
+
+interface ChatCardProps {
+  role: RoleId;
+  session: RoleSession;
+  busy: boolean;
+  pending: PendingRun | null;
+  player: Player;
+  onRoleChange: (role: RoleId) => void;
+  onSend: (prompt: string) => void;
+  onCollapse: () => void;
+}
+
+function RunningBubble({ player }: { player: Player }) {
+  usePlayerVersion(player);
+  const seg = player.timeline ? segmentAt(player.timeline, player.t) : null;
+  return (
+    <div className="msg assistant">
+      <div className="msg-meta">ASSISTANT · running</div>
+      <div className="msg-bubble running">
+        <span className="spinner" />
+        <span>{seg ? seg.label : 'sending prompt to the API gateway…'}</span>
+      </div>
+    </div>
+  );
+}
+
+function AssistantBubble({ msg }: { msg: ChatMessage }) {
+  const r = msg.result;
+  if (msg.error) {
+    return (
+      <div className="msg assistant error">
+        <div className="msg-meta">ASSISTANT · error</div>
+        <div className="msg-bubble">⚠️ {msg.error}</div>
+      </div>
+    );
+  }
+  if (!r) {
+    return (
+      <div className="msg assistant">
+        <div className="msg-meta">ASSISTANT</div>
+        <div className="msg-bubble">{msg.text}</div>
+      </div>
+    );
+  }
+  const redacted = r.redactions?.reduce((s, x) => s + x.count, 0) ?? 0;
+  const rows = r.fetched?.reduce((s, f) => s + f.rows.length, 0) ?? 0;
+
+  return (
+    <div className={`msg assistant ${r.denied ? 'denied' : ''}`}>
+      <div className="msg-meta">
+        {r.persona.name} · {r.denied ? 'guardrail response' : r.live ? 'live Gemini response' : 'simulated response'}
+      </div>
+      <div className="msg-bubble">{r.answer}</div>
+      <div className="msg-badges">
+        {r.denied ? (
+          <>
+            <span className="badge red">⛔ DENIED AT GATEWAY</span>
+            <span className="badge">no DB read</span>
+            <span className="badge">no model call</span>
+            <span className="badge mint">$0.00</span>
+          </>
+        ) : (
+          <>
+            <span className={`badge ${r.model === 'pro' ? 'orange' : 'mint'}`}>
+              {r.model === 'pro' ? '🧠 Gemini Pro' : '⚡ Gemini Flash'}
+            </span>
+            {r.live ? (
+              <span className="badge solid-ok">● LIVE GEMINI</span>
+            ) : (
+              <span className="badge solid-sim" title={r.fallbackDetail}>
+                ◐ SIMULATED — {r.fallbackReason ? FALLBACK_LABEL[r.fallbackReason] : 'fallback'}
+              </span>
+            )}
+            {r.usage ? (
+              <span className="badge sky">
+                {fmtInt(r.usage.inputTokens)} in / {fmtInt(r.usage.outputTokens)} out{r.usage.estimated ? ' (est.)' : ''}
+              </span>
+            ) : null}
+            {r.cost != null ? <span className="badge yellow">cost {fmtCost(r.cost)}</span> : null}
+            {r.savings != null && r.savings > 0 ? (
+              <span className="badge violet">saved {fmtCost(r.savings)} vs always-Pro</span>
+            ) : null}
+            {r.savings === 0 && r.model === 'pro' ? <span className="badge">Pro chosen — no Flash saving</span> : null}
+            {redacted > 0 ? <span className="badge orange">🕵️ {redacted} PII value(s) masked</span> : null}
+            {rows > 0 ? <span className="badge">{rows} row(s) fetched</span> : null}
+          </>
+        )}
+        <span className="badge">{fmtTime(r.createdAt)}</span>
+      </div>
+      {!r.denied && r.live === false ? (
+        <div className="sim-note">
+          ⚠️ Live Gemini was not used: <b>{r.fallbackReason ? FALLBACK_LABEL[r.fallbackReason] : 'unavailable'}</b>
+          {r.fallbackDetail ? ` — ${r.fallbackDetail}` : ''}. This answer is a deterministic local simulation built from the
+          redacted rows; no external API call succeeded.
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+export function ChatCard({ role, session, busy, pending, player, onRoleChange, onSend, onCollapse }: ChatCardProps) {
+  const meta: RoleMeta = ROLES[role];
+  const persona = rolePersona(role);
+  const [input, setInput] = useState('');
+  const listRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    const el = listRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [session.messages.length, busy, pending?.prompt, role]);
+
+  useEffect(() => {
+    setInput('');
+  }, [role]);
+
+  const submit = (text: string) => {
+    const q = text.trim();
+    if (!q || busy) return;
+    onSend(q);
+    setInput('');
+  };
+
+  return (
+    <div className="chat-card card" style={{ ['--role-color' as string]: meta.color, ['--role-soft' as string]: meta.soft } as CSSProperties}>
+      <div className="chat-head">
+        <div className="chat-logo">🔭</div>
+        <div style={{ flex: 1, minWidth: 0 }}>
+          <div className="chat-title">Structured chatbot visualizer</div>
+          <div className="chat-subtitle">Lumora Living Inc. · AI request observatory</div>
+        </div>
+        <button className="icon-btn" onClick={onCollapse} title="Collapse chat to see more canvas" aria-label="Collapse chat">
+          ⟨
+        </button>
+      </div>
+
+      <div className="chat-section">
+        <div className="section-label">
+          Session role <small>each role = its own session</small>
+        </div>
+        <div className="role-grid">
+          {ROLE_ORDER.map((r) => {
+            const m = ROLES[r];
+            return (
+              <button
+                key={r}
+                className={`role-btn ${r === role ? 'active' : ''}`}
+                style={{ ['--role-soft' as string]: m.soft } as CSSProperties}
+                onClick={() => onRoleChange(r)}
+                title={`${m.label} — ${m.tagline}`}
+                aria-pressed={r === role}
+              >
+                <span className="r-icon">{m.icon}</span>
+                {m.label}
+              </button>
+            );
+          })}
+        </div>
+        <div className="persona">
+          <div className="persona-top">
+            <span style={{ fontSize: 17 }}>{meta.icon}</span>
+            <span className="persona-name">{persona.name}</span>
+            <span className="persona-title">
+              · {persona.title} · {persona.employeeId}
+            </span>
+          </div>
+          <div className="persona-perm" title={`Can: ${meta.can.join('; ')}\nCannot: ${meta.cannot.join('; ')}`}>
+            <b>✓ Can:</b> {meta.can.join(' · ')}
+            <br />
+            <b>✕ Cannot:</b> {meta.cannot.join(' · ')}
+          </div>
+        </div>
+      </div>
+
+      <div className="messages" ref={listRef}>
+        {session.messages.length === 0 && !pending ? (
+          <div className="empty-state">
+            <b>Pick a role and send a prompt.</b> Your request becomes a cartoon packet that rides the pipes: Gateway
+            (auth + RBAC) → Database fetch → Context Builder (PII redaction) → Router → Gemini Flash or Pro → back to
+            chat.
+            <div className="empty-flow">
+              <span style={{ ['--chip' as string]: 'var(--pink)' } as CSSProperties}>💬 Chat</span>
+              <span style={{ ['--chip' as string]: 'var(--yellow)' } as CSSProperties}>🛂 Gateway</span>
+              <span style={{ ['--chip' as string]: 'var(--violet)' } as CSSProperties}>🗄️ DB</span>
+              <span style={{ ['--chip' as string]: 'var(--sky)' } as CSSProperties}>🧼 PII</span>
+              <span style={{ ['--chip' as string]: 'var(--orange)' } as CSSProperties}>🧭 Router</span>
+              <span style={{ ['--chip' as string]: 'var(--mint)' } as CSSProperties}>✨ Gemini</span>
+            </div>
+            <div style={{ marginTop: 8 }}>
+              <b>Canvas tips:</b> scroll to zoom · drag to pan · the camera follows the active stage · use the playback
+              bar to pause, step or slow down.
+            </div>
+          </div>
+        ) : null}
+
+        {session.messages.map((msg) =>
+          msg.role === 'user' ? (
+            <div key={msg.id} className="msg user">
+              <div className="msg-meta">
+                YOU AS {meta.label.toUpperCase()} {meta.icon}
+              </div>
+              <div className="msg-bubble">{msg.text}</div>
+            </div>
+          ) : (
+            <AssistantBubble key={msg.id} msg={msg} />
+          ),
+        )}
+
+        {pending ? (
+          <>
+            <div className="msg user">
+              <div className="msg-meta">
+                YOU AS {meta.label.toUpperCase()} {meta.icon}
+              </div>
+              <div className="msg-bubble">{pending.prompt}</div>
+            </div>
+            {pending.error ? (
+              <div className="msg assistant error">
+                <div className="msg-meta">ASSISTANT · error</div>
+                <div className="msg-bubble">⚠️ {pending.error}</div>
+              </div>
+            ) : (
+              <RunningBubble player={player} />
+            )}
+          </>
+        ) : null}
+      </div>
+
+      <div className="chat-presets">
+        <div className="section-label">
+          Try a prompt <small>{meta.label} presets</small>
+        </div>
+        <div className="preset-list">
+          {PRESETS[role].map((q) => (
+            <button key={q} className="preset-btn" onClick={() => submit(q)} disabled={busy} title={`Send as ${meta.label}`}>
+              {q}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <div className="chat-input-row">
+        <textarea
+          className="chat-input"
+          value={input}
+          onChange={(e) => setInput(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' && !e.shiftKey) {
+              e.preventDefault();
+              submit(input);
+            }
+          }}
+          placeholder={busy ? 'Animating… (pause or skip in the playback bar)' : `Ask as ${meta.label}…`}
+          maxLength={1000}
+          aria-label={`Chat prompt as ${meta.label}`}
+        />
+        <button className="send-btn" onClick={() => submit(input)} disabled={busy || input.trim().length === 0}>
+          {busy ? '…' : 'Send'} <span>➤</span>
+        </button>
+      </div>
+      <div className="chat-foot">
+        <span>
+          {session.requestCount} request(s) · saved {fmtCost(session.totalSavings)} vs Pro
+        </span>
+        <span>history kept per role</span>
+      </div>
+    </div>
+  );
+}

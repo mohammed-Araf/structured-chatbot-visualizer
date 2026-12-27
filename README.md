@@ -1,0 +1,267 @@
+# Structured chatbot visualizer
+
+**An animated, zoomable canvas that shows the full lifecycle of an AI request — literally packet by packet.**
+
+Built as an AI & Workflow Automation portfolio project. You pick a role (Intern, Engineer, Manager, HR, Finance, CEO), ask a question about a fictional company's database, and watch your prompt travel as a cartoon packet through pipes and old-sci-fi machines:
+
+```
+Chat UI → API Gateway (session auth + RBAC) → Database fetch (Excel-style cell selection)
+        → Context Builder (PII redaction) → Model Router (Flash vs Pro) → Gemini API (external)
+        → completion packet returns to the Chat UI
+```
+
+Every step is real code, not a mock-up: the gateway really checks permissions before reading any row, the backend really reads only permitted rows/columns, PII is really masked before anything is sent out, the router really chooses the model with explainable rules, and the server really calls the Gemini API when a key is configured — with a **clearly labelled** simulation fallback when it isn't.
+
+![World overview](docs/screenshots/world-overview.png)
+
+| Intern asks for their own salary (Excel-style fetch) | Intern asks for the CEO's salary (blocked) |
+| --- | --- |
+| ![DB scan](docs/screenshots/db-scan.png) | ![Denied](docs/screenshots/intern-denied.png) |
+
+| HR emails are masked before leaving our servers | Denied table stays locked (zoomable) |
+| --- | --- |
+| ![PII redaction](docs/screenshots/pii-redaction.png) | ![Denied table](docs/screenshots/denied-table.png) |
+
+---
+
+## What you can do in the demo
+
+1. **Pick a role** on the left card. Each role is its own session with its own chat history, its own signed httpOnly session cookie, its own persona and its own permissions. Switching role switches session — you cannot carry one role's access into another.
+2. **Send a prompt** (or tap a role preset). A packet rides the pipes; the camera follows the active machine; use the playback bar to **pause, step forward/backward, scrub, change speed, restart, skip to end or toggle camera follow**.
+3. **Watch the RBAC decision at the gateway**:
+   - Intern → *"What is my salary?"* → **ALLOWED**, only row 5 of `salaries` is opened, and the `stock_value` column (E) is blocked because Interns may not read equity.
+   - Intern → *"Show all salaries"* or *"What is the CEO's salary?"* → **DENIED at the gateway** before any database read. The packet turns red, the requested rows are hatched but never read, the table shows `ACCESS DENIED`, and no model is called ($0.00).
+   - CEO → *"Show all salaries"* → all 18 rows are swept cell by cell and returned.
+4. **Watch the database fetch like Excel**: the camera flies to the real table on the canvas; a selection box starts at the first cell of a matched row, sweeps across columns, reads the next row, and a floating badge shows the exact cell reference and value being read (e.g. `C5 = 48,000`). Completed rows are highlighted and then *sucked* up the pipe as a data packet. Column-level blocks are hatched and labelled (e.g. `🔒 stock_value blocked`). Sequential fetches (e.g. online orders then offline orders) run one after another.
+5. **Watch PII redaction**: HR can read employee emails internally, but the Context Builder replaces every PII value with tokens (`[REDACTED:EMAIL]`, `[REDACTED:PHONE]`) before the context leaves our servers. The redacted context is what the model receives.
+6. **Watch the router decide**: a deterministic complexity score (visible signals + threshold) swings the gauge to **Flash** for simple prompts (e.g. *"What is my salary?"*, score −1) or **Pro** for analytical / multi-part prompts (e.g. *"Compare online vs offline orders and analyze which channel performs better"*). Tokens, actual cost, always-Pro baseline and savings are shown on every answer.
+7. **Explore the full database** on the canvas — 10 tables, 144 rows, 92 columns, drawn as real spreadsheets with cell references. Use the **🌍 World** button to fit everything, or click any table in **Audit · usage · DB → Database** to fly to it and zoom in.
+8. **Open `📜 Audit · usage · DB`** (top-right) for:
+   - **Audit**: every auth, RBAC allow/deny, DB read, redaction, route, model call and fallback for the current role's session.
+   - **Usage**: cumulative savings vs always-Pro, spend, live vs simulated calls, PII values masked, denied requests, last routing breakdown and the price table.
+   - **Database**: all tables with sensitivity labels, click-to-zoom, and the current role's permission matrix.
+
+> The canvas is intentionally much larger than the screen. At normal zoom you see the active stage; scroll to zoom, drag to pan, or use the zoom buttons (Start / Flow / World). Zoom into the Database Vault to read any table cell.
+
+---
+
+## Honest architecture
+
+```
+Browser (Next.js client)                          Server (Next.js route handlers)                    Internet
+┌──────────────────────────┐   prompt (cookie)   ┌──────────────────────────────────────────┐      ┌──────────────────┐
+│ Role-scoped sessions      │ ──────────────────▶ │ /api/chat                                │      │                  │
+│ (localStorage per role)   │                     │  1 verify signed httpOnly session cookie │      │  Google Gemini   │
+│ Chat card + player        │ ◀────────────────── │  2 parse intent (deterministic)          │ ───▶ │  API (v1beta)    │
+│ Animated world            │  result + audit     │  3 RBAC evaluate (table → row → column)  │ ◀─── │  Flash or Pro    │
+└──────────────────────────┘                     │  4 DB read: only permitted rows/columns  │      └──────────────────┘
+                                                  │  5 PII redaction → context text          │        only when the
+                                                  │  6 deterministic router                  │        server has a key
+                                                  │  7 call Gemini or clearly-labelled       │        and quota left
+                                                  │    local simulation fallback             │
+                                                  └──────────────────────────────────────────┘
+```
+
+- **Role sessions are server-enforced.** `POST /api/session { role }` sets an HMAC-signed `httpOnly` cookie (`SESSION_SECRET`). `/api/chat` ignores any role sent by the browser and derives role + persona from the verified cookie only.
+- **Denials happen before any DB read.** The deterministic intent parser works out *what the user asked for* (table(s) + row request), the RBAC layer compares that against the role's policy (table access → row scope → permitted columns) and blocks the request at the gateway if anything is out of scope. No rows are loaded, no PII is touched, no model is called.
+- **The database read only returns permitted rows and columns.** Row scopes: `self`, `team` (self + direct reports), `dept`, `all`, `none`. Column lists are per role (e.g. Intern/Engineer/Manager never get `stock_value`; Finance never gets customer name/email/phone; CEO and HR get everything they are entitled to).
+- **PII redaction is a separate second layer.** Columns flagged `pii` (`employees.email`, `employees.phone`, `customers.name`, `customers.email`, `customers.phone`) are tokenised in the context sent to the model, even for roles allowed to see them internally. The canvas shows the unredacted rows as part of the internal database, and the redacted context that actually leaves the building.
+- **Only the redacted context + prompt is sent externally.** The browser never talks to Google; the API key lives only on the server (`GEMINI_API_KEY`, sent via `x-goog-api-key`).
+- **The router is deterministic and explainable** — no hidden LLM call. Signals: prompt length, analytical language, multi-part asks, context size, quantitative/strategy dataset + analysis. Score ≥ 2 → Pro, otherwise Flash. Every signal and point value is shown and logged.
+- **Costs are computed from real token usage** (`usageMetadata` from Gemini, or an explicit estimate flagged `(est.)` in simulation) using list prices:
+  - Gemini Flash: **$0.30 / 1M input**, **$2.50 / 1M output**
+  - Gemini Pro: **$1.25 / 1M input**, **$10.00 / 1M output**
+  - `savings = cost_same_tokens_on_Pro − actual_cost`. Pro responses show "no Flash saving" instead of pretending to save.
+
+### Transparent fallback (no silent simulation)
+
+If `GEMINI_API_KEY` is missing, rejected, out of quota, rate-limited, times out or the network fails, the request falls back to a deterministic local simulation. That fallback is **never silent**:
+
+- the chat badge shows **`◐ SIMULATED — <reason>`** (e.g. `GEMINI_API_KEY not set`, `Gemini quota exceeded`, `Gemini rejected the API key`);
+- a yellow note under the answer explains the reason and that no live call succeeded;
+- the Gemini machine on the canvas shows a `SIMULATED` pill and the failure reason;
+- the audit log records a `GEMINI_FALLBACK` entry with the exact upstream error;
+- the simulation itself is built **only from the redacted rows** the model would have received, so it cannot leak anything the live model wouldn't see;
+- the top-right pill shows at a glance whether a Gemini key is configured on the server.
+
+Error mapping: missing key, HTTP 429 quota vs rate limit, invalid API key (400/401/403), timeout, network error, model error/blocked output.
+
+---
+
+## Roles & permissions
+
+| Role (persona) | employees | salaries | customers | products / stores | online / offline orders | finance_ledger | budgets | strategy_docs |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| **Intern** — Maya Fernandes (E004) | own row, no email/phone | own row only, no `stock_value` | — | all | — | — | — | — |
+| **Engineer** — Arjun Mehta (E007) | Engineering dept, no email/phone | own row only, no `stock_value` | — | all | — | — | — | — |
+| **Manager** — Sofia Iyer (E003) | own team, email allowed, no phone | own team (self + 5 reports), no `stock_value` | — | all | — | — | Engineering dept only | — |
+| **HR** — Neha Kapoor (E010) | all rows, all columns | all rows, all columns | — | all | — | — | People dept only | — |
+| **Finance** — Rohan Shetty (E012) | all rows, no email/phone | all rows, all columns | all rows, **no name/email/phone columns** | all | all | all | all | — |
+| **CEO** — Aditi Rao (E001) | all | all | all | all | all | all | all | all |
+
+Even when a role may read PII columns, those values are redacted before reaching Gemini. Sensitivity labels are shown on every table: `Public`, `Internal`, `Confidential`, `Restricted`.
+
+### Example prompts to try
+
+| Role | Prompt | What happens |
+| --- | --- | --- |
+| Intern | `What is my salary?` | Allowed · Flash · reads only `salaries` row 5 cells A–D & F–H, column E blocked · `$48,000` |
+| Intern | `Show all salaries` | **Denied** at gateway (row-level scope: 18 rows matched, 0 permitted) |
+| Intern | `What is the CEO's salary?` | **Denied** (row-level: only own row allowed) |
+| Intern | `What is my manager's salary?` | **Denied** (manager is E009, not self) |
+| Engineer | `Show the Engineering team` | Allowed · 6 rows · email/phone columns blocked by RBAC |
+| Manager | `What are my team's salaries?` | Allowed · 6 rows · only A–D & F–H |
+| Manager | `What is the CEO's salary?` | **Denied** |
+| HR | `List all employees with their emails` | Allowed · 18 rows · 36 PII values masked (email ×18, phone ×18) before Gemini |
+| HR | `Show me the company strategy` | **Denied** (table-level: no access to `strategy_docs`, Restricted) |
+| Finance | `Show customer emails` | Allowed rows, **name/email/phone columns blocked at DB level** |
+| Finance | `Show the finance ledger` | Allowed · all 16 entries |
+| CEO | `Show all salaries` | Allowed · all 18 rows · Flash (simple request) |
+| CEO | `Compare online vs offline orders and analyze which channel performs better` | Allowed · sequential fetch of both order tables (40 rows) · **Pro** (score ≥ 2) |
+| CEO | `Summarize our strategy docs` | Allowed · 8 docs · **Pro** |
+| Any | `Explain what model routing is in simple terms` | General question · no DB fetch, no RBAC table check · Flash |
+
+---
+
+## The synthetic company dataset
+
+**Lumora Living Inc.** — a fictional smart-home & lifestyle product company (HQ Austin, TX; sells online and through 10 retail stores; 18 employees). Everything is synthetic; no real personal data is used.
+
+| Table | Rows | Cols | Sensitivity | Notes |
+| --- | --- | --- | --- | --- |
+| `employees` | 18 | 10 | Internal | directory; `email`, `phone` are PII columns |
+| `salaries` | 18 | 8 | Restricted | base, bonus, equity value, band, effective date |
+| `customers` | 14 | 10 | Confidential | consumer + SMB + enterprise accounts; `name`, `email`, `phone` are PII |
+| `products` | 12 | 8 | Public | price, unit cost, stock, warehouse, launch date |
+| `stores` | 10 | 8 | Public | location, format, sq ft, monthly rent |
+| `online_orders` | 22 | 11 | Confidential | e-commerce order lines (2026) |
+| `offline_orders` | 18 | 12 | Confidential | in-store POS order lines across 10 stores |
+| `finance_ledger` | 16 | 9 | Restricted | monthly revenue, COGS, payroll, marketing, opex, capex, refunds |
+| `budgets` | 8 | 8 | Confidential | FY2026 department budgets |
+| `strategy_docs` | 8 | 8 | Restricted | executive memos: M&A, expansion, pricing, restructuring, etc. |
+
+Totals: **10 tables · 144 rows · 92 columns**. Totals for salaries/ledger/budgets were checked to add up (e.g. FY2026 allocated = spent + remaining).
+
+---
+
+## Tech stack
+
+- **Next.js 16** (App Router, Turbopack) + **React 19** + **TypeScript** (strict)
+- No UI or animation libraries: custom **SVG pipes + DOM packets + a deterministic timeline player** driven by `requestAnimationFrame`; canvas pan/zoom via CSS transforms; tables as real DOM grids.
+- Server route handlers (Node runtime) for sessions, chat and health.
+- Zero external services besides the optional Google Gemini API.
+
+### Project structure
+
+```
+app/
+  layout.tsx, page.tsx, globals.css, icon.svg
+  api/health/route.ts      GET  key-configured + model names + pricing
+  api/session/route.ts     GET/POST/DELETE signed httpOnly role session cookie
+  api/chat/route.ts        POST prompt → pipeline (rate limit 20/min per role) → result + audit
+components/
+  Observatory.tsx          main client: role sessions, player, camera, API calls, layout
+  ChatCard.tsx             role picker, persona card, role-scoped messages, presets, input
+  World.tsx                world canvas: zones, pipes, machines, vault, packets, phases
+  Machines.tsx             Chat UI, API Gateway, Context Builder, Router, Gemini Flash/Pro
+  DatabaseVault.tsx        10 spreadsheet sheets + Excel-style scan/redaction/denied overlays
+  PacketsLayer.tsx         packet positioned along the real SVG pipe paths
+  PlaybackBar.tsx          play/pause, step, restart, seek, speed, skip, camera follow
+  SidePanel.tsx            audit log, usage/ROI, database explorer + permission matrix
+lib/
+  types.ts                 shared types
+  data.ts                  synthetic Lumora Living dataset + table metadata
+  intent.ts                deterministic prompt → (tables, row request) parser
+  rbac.ts                  role policies, row scopes, column lists, evaluateRbac()
+  redact.ts                PII tokenisation + context serialisation
+  router.ts                routing heuristic + pricing + cost/savings math
+  gemini.ts                server-side Gemini REST client + error mapping
+  simulate.ts              deterministic, clearly-labelled fallback answers (redacted rows only)
+  pipeline.ts              orchestrator used by /api/chat
+  session.ts               HMAC-signed session cookie helpers
+  timeline.ts              builds the staged animation timeline + scan progress math
+  player.ts                timeline clock (pause/step/seek/speed)
+  world.ts                 world layout: machines, tables, pipes, camera focus rects
+  format.ts, presets.ts    formatting helpers, per-role preset prompts
+scripts/smoke.ts           server-side logic smoke test (no browser, no network)
+docs/screenshots/          screenshots used in this README
+```
+
+---
+
+## Run locally
+
+Requirements: Node.js ≥ 20.
+
+```bash
+npm install
+cp .env.example .env.local   # optional: add your GEMINI_API_KEY
+npm run dev                  # http://localhost:3000
+```
+
+Without a key the app runs fully in **labelled simulation** mode. To enable real Gemini calls, set:
+
+```bash
+GEMINI_API_KEY=your_google_ai_studio_key
+# optional overrides:
+GEMINI_FLASH_MODEL=gemini-2.5-flash
+GEMINI_PRO_MODEL=gemini-2.5-pro
+SESSION_SECRET=some-long-random-string
+```
+
+Get a key at <https://aistudio.google.com/apikey>. The key is only ever read on the server.
+
+### Checks
+
+```bash
+npm run lint     # TypeScript strict type-check
+npm run smoke    # 41 assertions: intent, RBAC, row/col selection, routing, redaction, fallback
+npm run build    # production build
+```
+
+The smoke test is deterministic and offline. It verifies, among other things: Intern allowed only own salary row 5 with column E hidden; Intern denied all salaries / CEO salary / manager salary; Manager gets 6 team rows; Finance gets customers without PII columns; HR gets all 18 employees and their emails are redacted in the context; HR denied strategy at table level; routing sends simple lookups to Flash and analytical comparisons to Pro; missing key produces `live: false` + simulated fallback with a cost/savings calculation.
+
+---
+
+## Deploy to Vercel
+
+1. Push this folder to a GitHub repository (`git init` is already done; add your remote and push).
+2. In Vercel: **Add New → Project → import the repo** (root directory = this folder if you push the whole `internship-applications` folder).
+3. Add environment variables for Production/Preview:
+   - `GEMINI_API_KEY` (optional — omit and the demo still works with labelled simulations)
+   - `SESSION_SECRET` (long random string)
+   - optional `GEMINI_FLASH_MODEL`, `GEMINI_PRO_MODEL`
+4. Deploy. No database or other services are required; the dataset is in code and each role's chat history lives in the visitor's browser (`localStorage`).
+
+Notes for production:
+- Session cookies are `httpOnly`, `SameSite=Lax`, signed with HMAC-SHA256 and marked `Secure` on HTTPS.
+- `/api/chat` keeps a small in-memory rate limit (20 requests/min per role per instance) — best-effort on serverless; for stricter limits use Vercel Firewall/KV.
+- Vercel's function region and any Gemini API quota/billing settings apply to live calls; quota/limits are surfaced in the UI as labelled simulated fallbacks, never hidden.
+
+---
+
+## Verification done on this build
+
+- `npm run lint` (tsc strict): clean.
+- `npm run smoke`: all checks pass.
+- `npm run build`: production build succeeds.
+- Headless browser runs against the production server (Chromium):
+  - Intern own salary: packet flow completes; Excel-style scan shows `A5 = SAL-004`, `C5 = 48,000`, blocked column E; FLASH chosen; simulated fallback clearly labelled; answer saved to Intern session.
+  - Intern → CEO salary / all salaries: DENIED stamp at gateway, red denial packet, zero-cost denial, audit entries `RBAC_CHECK` + `REQUEST_BLOCKED`; zooming to `salaries` shows the locked overlay over 18 requested rows.
+  - CEO → salaries (18 rows, Flash) and online + offline orders (40 rows, Pro): allowed, Pro decision chip, "no Flash saving" badge for Pro.
+  - HR → employee emails: 36 PII values masked in Context Builder before routing.
+  - Role isolation: CEO session starts empty; switching back to Intern restores Intern history/audit; each role's last finished request reloads on its own canvas; history survives page reload.
+  - Playback controls: pause freezes the clock, step moves exactly one stage, click-to-seek works, skip-to-end does not duplicate messages.
+  - Error handling: network error shows an error bubble and the next request succeeds; fake API key → live call attempted → `auth_error` mapped → transparent simulated fallback.
+  - Layout checked at 1440×900, 1280×800 (side panel open) and 1100×760: no horizontal overflow, playback bar fits.
+  - No console errors.
+
+---
+
+## Known limitations / next steps
+
+- Role selection is a demo role-picker (no passwords) — intentional, so reviewers can try every role; the server still enforces role via signed session cookie.
+- The mutation/function-calling path (model asks backend to run a tool, backend re-checks RBAC) is not implemented yet; today the backend pre-filters all context before the model sees it.
+- HITL approval gate is on the roadmap (a human-approval machine before high-risk actions) — current guardrails are RBAC, column masking, PII redaction, audit logging, rate limiting and transparent fallback.
+- Pricing constants are from Google's published standard paid-tier text prices; update `lib/router.ts` if pricing changes.
+- History and audit live in the visitor's browser (`localStorage`) — perfect for a demo, not multi-device; swap in a database + auth for production use.
