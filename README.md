@@ -30,9 +30,13 @@ Every step is real code, not a mock-up: the gateway really checks permissions be
 | --- | --- |
 | ![Router decision](docs/screenshots/router-decision.png) | ![Usage panel](docs/screenshots/usage-panel.png) |
 
-| Multi-key failover succeeded (key #1 failed → key #2 live) | All keys failed: per-key results listed in the chat box |
+| Multi-key failover succeeded (key #1 failed → key #2 live) | Pro lane: Hydrogen too slow → live fallback model |
 | --- | --- |
-| ![Key failover](docs/screenshots/key-failover.png) | ![All keys failed](docs/screenshots/all-keys-failed.png) |
+| ![Key failover](docs/screenshots/key-failover.png) | ![Pro fallback](docs/screenshots/pro-fallback-live.png) |
+
+| Every key/model attempt failed (listed in the chat box) | Waiting state with timer + Cancel |
+| --- | --- |
+| ![All attempts failed](docs/screenshots/all-keys-failed.png) | ![Waiting](docs/screenshots/waiting-cancel.png) |
 
 ---
 
@@ -83,9 +87,9 @@ Browser (Next.js client)                          Server (Next.js route handlers
 - **The router is deterministic and explainable** — no hidden LLM call. Signals: prompt length, analytical language, multi-part asks, context size, quantitative/strategy dataset + analysis. Score ≥ 2 → Pro, otherwise Flash. Every signal and point value is shown and logged.
 - **Costs are computed from real token usage** (`usageMetadata` from Gemini, including thinking tokens, or an explicit estimate flagged `(est.)` in simulation) using current list prices (checked against Google's pricing page, Dec 2026):
   - Flash lane, default model **`gemini-3.5-flash-lite`**: **$0.30 / 1M input**, **$2.50 / 1M output**
-  - Pro lane, default model **`gemini-4-hydrogen`** (a frontier reasoning model that is available on Google's **free tier**): **$1.50 / 1M input**, **$7.50 / 1M output**
+  - Pro lane, default primary model **`gemini-4-hydrogen`** (a frontier reasoning model available on Google's **free tier**): **$1.50 / 1M input**, **$7.50 / 1M output**. Optional fallback model **`gemini-3.5-flash-lite`** (used when the primary is slow/unavailable on the free tier): **$0.30 / $2.50**
   - Optional literal Pro model **`gemini-pro-latest`** (Gemini 3.1 Pro, **not** on the free tier): **$2.00 / 1M input**, **$12.00 / 1M output** for prompts ≤ 200k
-  - `savings = cost_same_tokens_on_Pro_lane_model − actual_cost`. Pro-lane responses show "Pro lane chosen — no Flash saving" instead of pretending to save. Thinking tokens are billed as output tokens and included in usage/cost.
+  - `savings = cost_same_tokens_at_Pro_lane_prices − actual_cost_at_the_model_that_answered`. A primary-Pro answer shows "Pro lane chosen — no Flash saving"; a Pro-lane fallback answer is priced at Flash rates and shows the real saving. Thinking tokens are billed as output tokens and included in usage/cost.
   - Google's older `gemini-2.5-flash` / `gemini-2.5-pro` now return **404 for new API keys**, so the defaults above are current models; override with `GEMINI_FLASH_MODEL` / `GEMINI_PRO_MODEL` and update `PRICING` in `lib/router.ts` if you switch models.
 
 ### Transparent fallback (no silent simulation)
@@ -101,28 +105,36 @@ If `GEMINI_API_KEY` is missing, rejected, out of quota, rate-limited, times out 
 
 Error mapping: missing key, HTTP 429 quota vs rate limit, invalid/revoked API key (400/401/403), overloaded model (HTTP 502/503/504 / `UNAVAILABLE`), timeout, network error, deprecated/unknown model or blocked output. Upstream error text is compacted to one short line for the UI and audit log.
 
-### Multiple API keys from different Google accounts (automatic failover loop)
+### Multi-key pool + Pro-lane fallback chain (built for the free tier)
 
-Set `GEMINI_API_KEYS` to a comma-separated list of keys (keys from different Google accounts / projects; `GEMINI_API_KEY` still works for a single key). For every prompt the server loops through the pool **in order**:
+Set `GEMINI_API_KEYS` to a comma-separated list of keys from different Google accounts / projects (`GEMINI_API_KEY` still works for a single key). Each account carries its own free-tier quota, so 3 accounts ≈ **1,500 Flash-lite requests/day** and **60 Hydrogen requests/day**.
 
-1. Try key #1. On **any** error — quota exceeded, rate limit, invalid/revoked key, overloaded model, timeout, network error or model error — record `{ key #1, reason, detail }` and move to key #2.
-2. Keep going until one key returns a live answer. The chat badge shows which key answered (`🔑 key 2/3 · failover`) and a note says which earlier keys failed and why; the audit log records every `GEMINI_KEY_FAIL` and the successful `GEMINI_CALL` (`via key #2/3 (automatic failover)`).
-3. If **every** key fails, the chat box shows a card listing each key's result (`Key #1 · Gemini quota exceeded — …`, `Key #2 · …`) plus a deterministic simulated answer built only from the redacted rows. The audit log records each attempt plus `GEMINI_FALLBACK (All N API keys failed …)`.
-4. Key values never leave the server; the browser only ever sees key numbers (`#1`, `#2`, …) and counts. Health reports `keyCount`, so the top pill reads e.g. `🟢 3 Gemini keys configured · auto-failover`.
-5. When several keys are configured each attempt gets a shorter timeout (`50 s / keyCount`, min 12 s, max 30 s) so trying the whole pool stays inside the function limit; a single key keeps 40 s.
+For every prompt the server runs a **bounded failover loop** (total budget `GEMINI_TOTAL_BUDGET_MS`, default **34 s** — comfortably inside Vercel's free Hobby plan 60 s function limit):
 
-> **Free-tier limits (read from AI Studio → Rate Limit for the free "Default Gemini Project", Dec 2026):**
+1. **Flash lane** (`gemini-3.5-flash-lite`, typically 1–4 s): key-level error (quota 429, rate limit, invalid key, network) → next key in the pool. Model-level error → no fallback model configured for Flash → done (simulated fallback).
+2. **Pro lane** (`gemini-4-hydrogen` primary): its free-tier latency is wildly variable — the same prompt was observed taking **4 s, 15 s, 32 s and 55 s+** depending on Google's queue. So each primary attempt is capped at `GEMINI_PRO_TIMEOUT_MS` (default **10 s**):
+   - **Key-level error** (quota, rate limit, invalid key, network) → next key with the same model.
+   - **Model-level error** (timeout, overloaded 503, model error) → switch to the **fallback model** `GEMINI_PRO_FALLBACK_MODEL` (default **`gemini-3.5-flash-lite`**, typically 1–3 s), starting from key #1 again because its quota bucket is separate. Set `GEMINI_PRO_FALLBACK_MODEL=off` to disable this.
+   - If the fallback model hits a key-level error, the loop continues through the remaining keys for it.
+3. Every attempt records `{ key #, model, reason, detail }` in the response, the audit log and the UI:
+   - **Live after failover:** badges `🔑 key 1/3 · failover` and `↪ fallback model` when the Pro-lane fallback answered, plus a blue note like *"Model + key failover: key #1 (gemini-4-hydrogen) failed (Gemini request timed out) → answered live with gemini-3.5-flash-lite on key #1/3."*
+   - **All attempts fail:** the chat box shows a yellow card listing every attempt (`Key #1 · gemini-4-hydrogen · Gemini request timed out — …`, `Key #2 · …`, `Key #1 · gemini-3.5-flash-lite · …`) and a deterministic simulated answer built only from the redacted rows. The header reads "All N Gemini API keys failed" when one model was tried, or "Every Gemini attempt failed (N attempts across K key(s) & M models)". With 3 invalid keys × 2 models the server still answers in **< 1 s**; the slowest realistic path is ~10 s primary + ~2 s fallback.
+   - The audit log records every `GEMINI_KEY_FAIL` (`Key #1/3 · gemini-4-hydrogen failed (…) → switching model`), the successful `GEMINI_CALL` (`as the Pro-lane fallback (primary gemini-4-hydrogen failed) via key #1/3`) or the final `GEMINI_FALLBACK`.
+4. **Pricing follows the model that actually answered.** A Pro-lane answer produced by the fallback `gemini-3.5-flash-lite` is priced at Flash rates ($0.30/$2.50) while the "always-Pro lane" baseline stays at $1.50/$7.50, so the dashboard shows the real saving next to `↪ fallback model`. A primary Hydrogen answer shows "Pro lane chosen — no Flash saving".
+5. **Waiting is visible and cancellable.** After sending, the chat bubble resets the canvas, shows a live timer + hint ("Usually a few seconds. If a key is out of quota or a model is slow, the next key / fallback model is tried automatically and every attempt is shown here.") and a **✕ Cancel** button. A 90 s client-side safety timeout converts a dead connection into an error bubble rather than an endless spinner.
+6. Key values never leave the server; the browser sees only key numbers (`#1`, `#2`, …) and counts. Health reports `keyCount` and `proFallbackModel`, so the top pill reads e.g. `🟢 3 Gemini keys configured · auto-failover`.
+
+> **Free-tier limits (read from AI Studio → Rate Limit for the free "Default Gemini Project", Dec 2026) and observed latency:**
 >
-> | Lane | Default model | Free-tier test limits | Paid price / 1M tokens (in / out) |
-> | --- | --- | --- | --- |
-> | Flash | `gemini-3.5-flash-lite` | 15 RPM · 250K TPM · 500 RPD — free of charge | $0.30 / $2.50 |
-> | Pro | `gemini-4-hydrogen` | 5 RPM · 250K TPM · 20 RPD — free of charge | $1.50 / $7.50 |
-> | (other free-tier models seen) | `gemini-3.8-flash`, `gemini-3.6-flash`, `gemini-helium` | 5 RPM · 250K TPM · 20 RPD | vary |
-> | literal Pro | `gemini-pro-latest` → Gemini 3.1 Pro | **0** — not available on free tier (HTTP 429, limit 0) | $2.00 / $12.00 |
+> | Lane / role | Model | Free-tier test limits | Paid price / 1M (in / out) | Observed latency (free tier) |
+> | --- | --- | --- | --- | --- |
+> | Flash | `gemini-3.5-flash-lite` | 15 RPM · 250K TPM · 500 RPD | $0.30 / $2.50 | 1–4 s |
+> | Pro primary | `gemini-4-hydrogen` | 5 RPM · 250K TPM · 20 RPD | $1.50 / $7.50 | **4–55 s+ (varies wildly)** |
+> | Pro fallback | `gemini-3.5-flash-lite` | same bucket as Flash | $0.30 / $2.50 | 1–3 s |
+> | other free-tier models seen | `gemini-3.8-flash`, `gemini-3.6-flash`, `gemini-helium` | 5 RPM · 250K TPM · 20 RPD | vary | 25 s+ in probes |
+> | literal Pro | `gemini-pro-latest` → Gemini 3.1 Pro | **0** — not available on free tier (HTTP 429, limit 0) | $2.00 / $12.00 | 429 |
 >
-> So both lanes run **live** on a free key: the Flash lane is fast (≈1–4 s, 500 requests/day), and the Pro lane uses Google's strongest free-tier model (`gemini-4-hydrogen`, ≈4–15 s, 20 requests/day). If you set `GEMINI_PRO_MODEL=gemini-pro-latest` on a free key, routed Pro prompts get `HTTP 429 RESOURCE_EXHAUSTED … model: gemini-3.1-pro` and the app shows `SIMULATED — Gemini quota exceeded` with the audit entry — enable billing if you want the literal Gemini Pro model.
->
-> Reasoning models think before answering; `GEMINI_THINKING_LEVEL` (default `low`) keeps the Pro lane interactive (~3–15 s). `default` lets the model think freely (slower, more thinking tokens billed as output).
+> Everything runs on **free keys**: Flash lane 1–4 s; Pro lane tries Hydrogen for at most 10 s, then answers live via the fast fallback in ~1–3 s more — total ≈ 11–13 s worst case, usually fast failover (< 2 s) when quotas are exhausted. Setting `GEMINI_PRO_MODEL=gemini-pro-latest` on a free key yields `HTTP 429 RESOURCE_EXHAUSTED … limit: 0` → `SIMULATED — Gemini quota exceeded`. `GEMINI_THINKING_LEVEL` (default `low`) controls thinking on reasoning models; `gemini-4-hydrogen` rejects `MINIMAL`, and `thinkingBudget` is rejected by the flash-lite models, so `thinkingLevel` is used for both lanes.
 
 ---
 
@@ -248,7 +260,11 @@ GEMINI_API_KEYS=key_from_account_1,key_from_account_2,key_from_account_3
 # optional overrides (defaults shown):
 GEMINI_FLASH_MODEL=gemini-3.5-flash-lite
 GEMINI_PRO_MODEL=gemini-4-hydrogen
+GEMINI_PRO_FALLBACK_MODEL=gemini-3.5-flash-lite   # Pro lane fallback when primary is slow/unavailable ("off" to disable)
 GEMINI_THINKING_LEVEL=low
+GEMINI_PRO_TIMEOUT_MS=10000                       # cap per primary Pro attempt
+GEMINI_PRO_FALLBACK_TIMEOUT_MS=15000             # cap per fallback attempt
+GEMINI_TOTAL_BUDGET_MS=34000                     # whole failover loop (well inside Vercel Hobby's 60 s limit)
 SESSION_SECRET=some-long-random-string
 ```
 
@@ -260,7 +276,7 @@ Get a key at <https://aistudio.google.com/apikey>. The key is only ever read on 
 
 ```bash
 npm run lint     # TypeScript strict type-check
-npm run smoke    # 56 assertions: intent, permissions, RBAC, row/col selection, routing, redaction, key pool, fallback
+npm run smoke    # 59 assertions: intent, permissions, RBAC, row/col selection, routing, redaction, key pool, Pro fallback, fallback cases
 npm run build    # production build
 ```
 
@@ -288,16 +304,21 @@ Notes for production:
 ## Verification done on this build
 
 - `npm run lint` (tsc strict): clean.
-- `npm run smoke`: 56/56 checks pass (includes permission-question intent, pipeline checks and key-pool parsing/dedupe).
+- `npm run smoke`: 59/59 checks pass (includes permission-question intent, pipeline checks, key-pool parsing/dedupe and Pro-fallback defaults).
 - `npm run build`: production build succeeds.
 - **Live Gemini checks with a real Google AI Studio free-tier key** (key kept only in `.env.local`, which is gitignored):
   - **Flash lane live:** Intern `What is my salary?` → routed to Flash → **live** `gemini-3.5-flash-lite` response ("your base salary is $48,000 with a $2,000 bonus… effective January 5, 2026", row r5), real usage 428 in / 49–63 out tokens (`estimated: false`), cost ≈ $0.00025–0.00029 per call, savings ≈ $0.0008 vs always-Pro-lane per call, audit `GEMINI_CALL` ok. Repeated calls succeed.
-  - **Pro lane live on the free tier:** CEO `Compare online vs offline orders and analyze which channel performs better` → routed to Pro → **live** `gemini-4-hydrogen` answer with real analysis ("Online generated $7,882.55 … vs Offline's $3,234.30 … AOV $358.30 vs $179.68 …"), real usage 3,152 in / 1,788–2,390 out tokens (including thinking tokens, `estimated: false`), cost ≈ $0.018–$0.023 per call at $1.50/$7.50, ~5–15 s latency with `thinkingLevel: low`, badge LIVE GEMINI + "Pro lane chosen — no Flash saving".
+  - **Pro lane live on the free tier (primary Hydrogen when fast):** when Google's queue was kind, the same CEO prompt answered live from `gemini-4-hydrogen` in ~13–15 s with real analysis and 3,152 in / 1,788–2,390 out tokens (thinking included), cost ≈ $0.018–$0.023, badge LIVE GEMINI + "Pro lane chosen — no Flash saving".
+  - **Pro lane on a slow Hydrogen day (the fix for the "stuck" feeling):** Hydrogen's free-tier latency for the same prompt was measured at 15 s, then >32 s, then 55.2 s for a tiny prompt. With the primary capped at 10 s, the CEO prompt now returns a **live** answer in **11.8 s**: attempt `key #1 · gemini-4-hydrogen` timed out at 10 s (`GEMINI_KEY_FAIL … switching model`) → `gemini-3.5-flash-lite` fallback answered via key #1 in ~1.8 s, `laneFallback: true`, `fallbackFromModel: 'gemini-4-hydrogen'`, real usage 3,199 in / 144 out, cost $0.00132 (Flash rates) vs always-Pro-lane $0.00588 → saved $0.00456; UI showed `↪ fallback model`, `🔑 key 1/3 · failover` and the blue *"Model + key failover…"* note.
+  - **Deterministic fallback test** (`GEMINI_PRO_TIMEOUT_MS=1000`): primary cut at the floor, fallback live in **4.2 s** total; 80-pro-fallback UI check passed (badges, note, audit, savings, no simulated note).
+  - **All keys/models fail:** 2 invalid keys on the Pro prompt → 4 attempts (2 keys × Hydrogen + flash-lite) listed in the chat card *"Every Gemini attempt failed (4 attempts across 2 key(s) & 2 models)"*; server answered in **0.8 s** (animation aside), audit shows 4 `GEMINI_KEY_FAIL` + `GEMINI_FALLBACK`.
+  - **Waiting UX:** with a deliberately delayed `/api/chat`, the bubble showed the live timer (`0s → 1s`), hint and `✕ Cancel`; Cancel removed the pending request, re-enabled presets, and the next request worked live. A 90 s client timeout guards dead connections.
   - **Permission question live:** Engineer `What access do I have in the database to look at?` → `permissions` intent → no rows read (`fetched: []`), backend attaches the Engineer RBAC matrix (prompt input 626 tokens) → live Flash answer listing readable tables/scopes (products + stores all rows; employees = Engineering dept only, 8/10 columns; salaries = own record E007, 7/8 columns), column blocks (`email`, `phone`, `stock_usd`), blocked tables (`customers`, `online_orders`, `offline_orders`, `finance_ledger`, `budgets`, `strategy_docs`), PII masking and gateway enforcement; audit `POLICY_LOOKUP` ok, no `DB_FETCH`.
   - **Redaction with a live model:** HR `List all employees with their emails` → live Flash response; the context contained only `[REDACTED:EMAIL]` / `[REDACTED:PHONE]`; the answer contained no raw email addresses.
   - **Literal Pro quota behaviour:** before switching the Pro lane to `gemini-4-hydrogen`, the same CEO prompt routed to `gemini-pro-latest` (Gemini 3.1 Pro) returned `429 RESOURCE_EXHAUSTED … model: gemini-3.1-pro … limit: 0` on the free tier → transparently labelled **SIMULATED — Gemini quota exceeded** with the audit entry; cost/savings for that fallback flagged estimated. With `GEMINI_PRO_MODEL=gemini-pro-latest` on a billed project the same lane goes live.
   - With an intentionally invalid key: live call attempted → `400 API key not valid` → mapped to `auth_error` → labelled simulated fallback.
   - **Multi-key failover (live):** pool `[invalid-key-one, real-key]` → key #1 failed (`auth_error`, HTTP 400) → loop moved to key #2 → live Flash answer succeeded; response carried `keyIndex: 2, keyCount: 2`, `keyAttempts: [{index: 1, ok: false, reason: 'auth_error'}]`; UI showed `🔑 key 2/2 · failover` badge + blue failover note; audit logged `GEMINI_KEY_FAIL` then `GEMINI_CALL … via key #2/2 (automatic failover) succeeded`.
+  - **Note on earlier single-key Hydrogen runs:** before the 10 s cap, the Pro prompt sometimes timed out on all 3 keys (17 s each) and produced the "All 3 Gemini API keys failed — Gemini request timed out" card. That specific failure mode is what the Pro fallback chain + 34 s total budget + 90 s client guard now prevent.
   - **All keys fail (live loop):** pool `[invalid-key-one, invalid-key-two]` → both keys attempted in order; response `live: false`, two `keyAttempts`; chat box showed the yellow card “All 2 Gemini API keys failed” with `Key #1 · Gemini rejected the API key — Gemini HTTP 400 INVALID_ARGUMENT …` and `Key #2 · …`; audit logged two `GEMINI_KEY_FAIL` + `GEMINI_FALLBACK (All 2 API keys failed …)`; simulated answer still returned from redacted rows.
   - **Real key pool of 3 Google accounts** (mdaraf44@gmail.com, alancruse007@gmail.com, mdaraf26@gmail.com) verified with direct API calls; stored only in `.env.local` (gitignored) and Vercel env vars.
   - Model/token budget pitfall found and fixed: Hydrogen on `thinkingBudget: 0` burned all 1,200 output tokens thinking and returned no text (`MAX_TOKENS`); the client now sends `thinkingLevel: low`, allows 4,096 output tokens, and counts `thoughtsTokenCount` as billed output tokens.
@@ -321,5 +342,6 @@ Notes for production:
 - HITL approval gate is on the roadmap (a human-approval machine before high-risk actions) — current guardrails are RBAC, column masking, PII redaction, audit logging, rate limiting and transparent fallback.
 - Pricing constants are from Google's published standard paid-tier text prices (Dec 2026: Flash-Lite $0.30/$2.50, Gemini 4 Hydrogen $1.50/$7.50, Gemini 3.1 Pro $2.00/$12.00 per 1M tokens); update `lib/router.ts` if Google changes pricing or you switch default models. Free-tier calls cost $0 in reality, but the dashboard deliberately shows paid-tier list prices for Flash vs Pro-lane to make the routing economics comparable.
 - Google rotates model names often: the old `gemini-2.5-*` defaults now 404 for new keys, `gemini-pro-latest` has no free-tier quota, and free-tier limits are small for the Pro lane (20 requests/day, 5 RPM). The app surfaces all of these honestly (see live checks) and model names + thinking level are env-overridable.
-- Free-tier quotas apply per Google account/project. Adding more keys to `GEMINI_API_KEYS` multiplies the daily budget and gives automatic failover, but every key is tried sequentially for the same prompt, so latency grows when early keys are exhausted (each failed attempt is logged in the chat box and audit).
+- Free-tier quotas apply per Google account/project. Adding more keys to `GEMINI_API_KEYS` multiplies the daily budget and gives automatic failover; fast errors (429 quota/rate-limit, 400 invalid key) cost only ~0.3 s per key. Only the Pro primary gets a 10 s cap, so the whole loop stays within the 34 s budget and Vercel Hobby's 60 s function limit; the slowest normal outcome is ~10 s primary + ~2 s fallback. Every attempt is listed in the chat box and audit log.
+- Free-tier latency of `gemini-4-hydrogen` is unpredictable (4–55 s+). The default configuration therefore relies on the fast `gemini-3.5-flash-lite` fallback for a responsive demo; if you want Hydrogen-only answers, set `GEMINI_PRO_FALLBACK_MODEL=off` and raise `GEMINI_PRO_TIMEOUT_MS` (may exceed Vercel's free function limit or feel slow).
 - History and audit live in the visitor's browser (`localStorage`) — perfect for a demo, not multi-device; swap in a database + auth for production use.

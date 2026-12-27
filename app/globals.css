@@ -1583,6 +1583,44 @@ button:disabled {
   font-weight: 800;
 }
 
+.msg-bubble.running.waiting {
+  align-items: flex-start;
+  width: 100%;
+}
+
+.run-text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.run-hint {
+  font-size: 10.5px;
+  font-weight: 700;
+  line-height: 1.4;
+  color: var(--ink-soft);
+}
+
+.run-cancel {
+  flex: 0 0 auto;
+  border: 2px solid var(--ink);
+  background: #fff;
+  border-radius: 10px;
+  font-size: 11px;
+  font-weight: 900;
+  padding: 4px 8px;
+  box-shadow: 2px 2px 0 rgba(43, 33, 64, 0.75);
+  white-space: nowrap;
+  transition: transform 0.08s, background 0.15s;
+}
+
+.run-cancel:hover {
+  background: var(--red-soft);
+  transform: translate(-1px, -1px);
+}
+
 .spinner {
   width: 15px;
   height: 15px;

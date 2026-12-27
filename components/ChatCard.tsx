@@ -24,11 +24,46 @@ interface ChatCardProps {
   player: Player;
   onRoleChange: (role: RoleId) => void;
   onSend: (prompt: string) => void;
+  onCancel: () => void;
   onCollapse: () => void;
 }
 
-function RunningBubble({ player }: { player: Player }) {
+function RunningBubble({ player, onCancel }: { player: Player; onCancel: () => void }) {
   usePlayerVersion(player);
+  const waiting = !player.timeline;
+  const [elapsed, setElapsed] = useState(0);
+
+  useEffect(() => {
+    if (!waiting) return;
+    setElapsed(0);
+    const startedAt = Date.now();
+    const id = setInterval(() => setElapsed(Math.floor((Date.now() - startedAt) / 1000)), 500);
+    return () => clearInterval(id);
+  }, [waiting]);
+
+  if (waiting) {
+    return (
+      <div className="msg assistant">
+        <div className="msg-meta">ASSISTANT · waiting for server</div>
+        <div className="msg-bubble running waiting">
+          <span className="spinner" />
+          <div className="run-text">
+            <div>
+              Sending prompt to the API gateway… <span className="mono-chip">{elapsed}s</span>
+            </div>
+            <div className="run-hint">
+              Usually a few seconds. If a key is out of quota or a model is slow, the next key / fallback model is tried
+              automatically and every attempt is shown here.
+            </div>
+          </div>
+          <button className="run-cancel" onClick={onCancel} title="Stop waiting for this request">
+            ✕ Cancel
+          </button>
+        </div>
+      </div>
+    );
+  }
+
   const seg = player.timeline ? segmentAt(player.timeline, player.t) : null;
   return (
     <div className="msg assistant">
@@ -120,13 +155,21 @@ function AssistantBubble({ msg }: { msg: ChatMessage }) {
                 ◐ SIMULATED — {r.fallbackReason ? FALLBACK_LABEL[r.fallbackReason] : 'fallback'}
               </span>
             )}
+            {r.laneFallback ? (
+              <span
+                className="badge orange"
+                title={`Pro-lane primary ${r.fallbackFromModel ?? ''} failed or was too slow → answered by fallback model ${r.modelName ?? ''}`}
+              >
+                ↪ fallback model
+              </span>
+            ) : null}
             {r.keyCount && r.keyCount > 1 && r.keyIndex ? (
               <span
                 className="badge sky"
                 title={`Answered with API key #${r.keyIndex} of ${r.keyCount} configured keys`}
               >
                 🔑 key {r.keyIndex}/{r.keyCount}
-                {r.keyIndex > 1 ? ' · failover' : ''}
+                {r.keyIndex > 1 || (r.keyAttempts?.length ?? 0) > 0 ? ' · failover' : ''}
               </span>
             ) : null}
             {r.usage ? (
@@ -148,17 +191,30 @@ function AssistantBubble({ msg }: { msg: ChatMessage }) {
       {!r.denied && r.live === false && (r.keyAttempts?.length ?? 0) > 1 ? (
         <div className="key-attempts">
           <div className="key-attempts-title">
-            🔑 All {r.keyAttempts!.length} Gemini API keys failed — showing a simulated answer
+            {(() => {
+              const attempts = r.keyAttempts!;
+              const models = new Set(attempts.map((a) => a.model).filter(Boolean)).size;
+              return models > 1
+                ? `🔑 Every Gemini attempt failed (${attempts.length} attempts across ${r.keyCount ?? attempts.length} key(s) & ${models} models) — showing a simulated answer`
+                : `🔑 All ${attempts.length} Gemini API keys failed — showing a simulated answer`;
+            })()}
           </div>
-          {r.keyAttempts!.map((a) => (
-            <div key={a.index} className="key-attempt-row">
-              <b>Key #{a.index}</b> · {a.reason ? FALLBACK_LABEL[a.reason] : 'error'}
+          {r.keyAttempts!.map((a, i) => (
+            <div key={i} className="key-attempt-row">
+              <b>Key #{a.index}</b>
+              {a.model ? (
+                <>
+                  {' '}
+                  · <span className="mono-chip">{a.model}</span>
+                </>
+              ) : null}{' '}
+              · {a.reason ? FALLBACK_LABEL[a.reason] : 'error'}
               {a.detail ? <span> — {a.detail}</span> : null}
             </div>
           ))}
           <div className="key-attempts-foot">
-            No key produced an answer, so this reply is a deterministic local simulation built only from the data rows
-            the model would have received (redacted).
+            No key/model produced an answer, so this reply is a deterministic local simulation built only from the data
+            rows the model would have received (redacted).
           </div>
         </div>
       ) : !r.denied && r.live === false ? (
@@ -170,18 +226,21 @@ function AssistantBubble({ msg }: { msg: ChatMessage }) {
       ) : null}
       {!r.denied && r.live && (r.keyAttempts?.length ?? 0) > 0 ? (
         <div className="failover-note">
-          🔑 Key failover:{' '}
+          🔑 {r.laneFallback ? 'Model + key ' : 'Key '}failover:{' '}
           {r.keyAttempts!
-            .map((a) => `key #${a.index} failed (${a.reason ? FALLBACK_LABEL[a.reason] : 'error'})`)
+            .map(
+              (a) =>
+                `key #${a.index}${a.model ? ` (${a.model})` : ''} failed (${a.reason ? FALLBACK_LABEL[a.reason] : 'error'})`,
+            )
             .join(', ')}{' '}
-          → answered live with <b>key #{r.keyIndex}/{r.keyCount}</b>.
+          → answered live with <b>{r.modelName ?? 'the fallback model'}</b> on <b>key #{r.keyIndex}/{r.keyCount}</b>.
         </div>
       ) : null}
     </div>
   );
 }
 
-export function ChatCard({ role, session, busy, pending, player, onRoleChange, onSend, onCollapse }: ChatCardProps) {
+export function ChatCard({ role, session, busy, pending, player, onRoleChange, onSend, onCancel, onCollapse }: ChatCardProps) {
   const meta: RoleMeta = ROLES[role];
   const persona = rolePersona(role);
   const [input, setInput] = useState('');
@@ -302,7 +361,7 @@ export function ChatCard({ role, session, busy, pending, player, onRoleChange, o
                 <div className="msg-bubble">⚠️ {pending.error}</div>
               </div>
             ) : (
-              <RunningBubble player={player} />
+              <RunningBubble player={player} onCancel={onCancel} />
             )}
           </>
         ) : null}

@@ -215,13 +215,15 @@ export interface FetchedTable {
   rows: AccessRow[];
 }
 
-/** Result of trying one API key from the server-side key pool. */
+/** Result of trying one API key (and model) from the server-side key pool. */
 export interface KeyAttempt {
   /** 1-based position of the key in the pool (the key value itself is never sent to the client) */
   index: number;
   ok: boolean;
   reason?: FallbackReason;
   detail?: string;
+  /** Exact model id tried in this attempt (e.g. gemini-4-hydrogen, gemini-3.5-flash-lite) */
+  model?: string;
 }
 
 export interface PipelineResult {
@@ -254,8 +256,12 @@ export interface PipelineResult {
   /** Which key in the pool answered (1-based) and how many keys are configured */
   keyIndex?: number;
   keyCount?: number;
-  /** Failed attempts before the successful key, or every key attempted when all failed */
+  /** Failed attempts before the successful key, or every attempt when all failed */
   keyAttempts?: KeyAttempt[];
+  /** True when the Pro lane's primary model failed and a fallback model produced the live answer */
+  laneFallback?: boolean;
+  /** The primary Pro-lane model that failed before the fallback model answered */
+  fallbackFromModel?: string;
   redactions?: RedactionItem[];
   redactedContext?: string;
   fetched?: FetchedTable[];
@@ -267,6 +273,8 @@ export interface HealthResult {
   keyCount: number;
   flashModel: string;
   proModel: string;
+  /** Model the Pro lane falls back to when the primary model fails / is too slow (null = disabled) */
+  proFallbackModel: string | null;
   pricing: PricingTable;
 }
 

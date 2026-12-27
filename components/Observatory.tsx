@@ -62,6 +62,7 @@ export default function Observatory() {
   const [loaded, setLoaded] = useState(false);
   const [pending, setPending] = useState<PendingRun | null>(null);
   const pendingRef = useRef<PendingRun | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
   const setPendingBoth = useCallback((v: PendingRun | null) => {
     pendingRef.current = v;
     setPending(v);
@@ -306,6 +307,15 @@ export default function Observatory() {
     return unsub;
   }, [player, focusRect]);
 
+  // ---- Cancel a request that is still waiting for the server -----------------
+  const cancelPending = useCallback(() => {
+    abortRef.current?.abort();
+    abortRef.current = null;
+    pendingRef.current = null;
+    setPending(null);
+    player.clear();
+  }, [player]);
+
   // ---- Send a prompt ---------------------------------------------------------
   const send = useCallback(
     async (text: string) => {
@@ -315,18 +325,33 @@ export default function Observatory() {
       if (!prompt || (existing && !existing.error)) return;
       const sendRole = roleRef.current;
       setToast(null);
+      abortRef.current?.abort();
+      const controller = new AbortController();
+      abortRef.current = controller;
+      // Reset the canvas and enter the waiting state immediately so the chat
+      // shows an honest "waiting for server" bubble with a timer and Cancel.
+      player.clear();
       setPendingBoth({ prompt, result: null });
+      // Client-side safety net: never spin forever if the network stalls.
+      const clientTimeout = setTimeout(() => controller.abort('client_timeout'), 90000);
       try {
         const res = await fetch('/api/chat', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ prompt }),
+          signal: controller.signal,
         });
+        if (controller.signal.aborted || roleRef.current !== sendRole) return;
         const data = (await res.json().catch(() => null)) as { result?: PipelineResult; error?: string } | null;
-        // Role switched while the request was in flight → discard it.
-        if (roleRef.current !== sendRole) return;
+        if (controller.signal.aborted || roleRef.current !== sendRole) return;
         if (!res.ok || !data?.result) {
-          setPendingBoth({ prompt, result: null, error: data?.error ?? `Request failed (HTTP ${res.status}).` });
+          setPendingBoth({
+            prompt,
+            result: null,
+            error:
+              data?.error ??
+              `The server returned HTTP ${res.status}${res.statusText ? ` ${res.statusText}` : ''}. Please try again — a shorter prompt or another key may succeed.`,
+          });
           if (res.status === 401) void ensureSession(sendRole);
           return;
         }
@@ -335,12 +360,27 @@ export default function Observatory() {
         setPendingBoth({ prompt, result: data.result });
         player.load(data.result, true);
       } catch (err) {
+        if (controller.signal.aborted) {
+          // User cancelled → pending was already cleared by cancelPending().
+          if (controller.signal.reason === 'client_timeout') {
+            pendingRef.current = null;
+            setPending({
+              prompt,
+              result: null,
+              error: 'No answer from the server within 90 seconds. The request was stopped — please try again.',
+            });
+          }
+          return;
+        }
         if (roleRef.current !== sendRole) return;
         setPendingBoth({
           prompt,
           result: null,
           error: `Network error: ${err instanceof Error ? err.message : String(err)}`,
         });
+      } finally {
+        clearTimeout(clientTimeout);
+        if (abortRef.current === controller) abortRef.current = null;
       }
     },
     [ensureSession, player, setPendingBoth],
@@ -353,6 +393,8 @@ export default function Observatory() {
       roleRef.current = next;
       setRole(next);
       // Cancel any run that is still in flight / animating (its user message was never committed).
+      abortRef.current?.abort();
+      abortRef.current = null;
       setPendingBoth(null);
       pendingRef.current = null;
       setToast(null);
@@ -467,6 +509,7 @@ export default function Observatory() {
           onSend={(p) => {
             void send(p);
           }}
+          onCancel={cancelPending}
           onCollapse={() => setChatCollapsed(true)}
         />
       ) : (

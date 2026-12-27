@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server';
-import { getApiKeyCount, getModelNames } from '@/lib/gemini';
+import { getApiKeyCount, getModelNames, getProFallbackModel } from '@/lib/gemini';
 import { PRICING } from '@/lib/router';
 import type { HealthResult } from '@/lib/types';
 
@@ -14,6 +14,7 @@ export async function GET() {
     keyCount,
     flashModel: names.flash,
     proModel: names.pro,
+    proFallbackModel: getProFallbackModel(),
     pricing: PRICING,
   };
   return NextResponse.json(body);

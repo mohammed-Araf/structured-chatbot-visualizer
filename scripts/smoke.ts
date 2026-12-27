@@ -2,7 +2,7 @@
  * Dev smoke test for the server-side pipeline logic (no network needed).
  * Run with: npm run smoke
  */
-import { getApiKeys } from '../lib/gemini';
+import { getApiKeys, getProFallbackModel } from '../lib/gemini';
 import { parseIntent } from '../lib/intent';
 import { evaluateRbac, rolePersona } from '../lib/rbac';
 import { routeModel } from '../lib/router';
@@ -136,6 +136,19 @@ console.log('— API key pool (multiple accounts → ordered failover) —');
   else process.env.GEMINI_API_KEYS = savedKeys;
   if (savedKey === undefined) delete process.env.GEMINI_API_KEY;
   else process.env.GEMINI_API_KEY = savedKey;
+}
+
+console.log('— Pro-lane fallback model (fast fallback when the frontier model is slow/unavailable) —');
+{
+  const saved = process.env.GEMINI_PRO_FALLBACK_MODEL;
+  delete process.env.GEMINI_PRO_FALLBACK_MODEL;
+  check('default Pro-lane fallback model is gemini-3.5-flash-lite', getProFallbackModel() === 'gemini-3.5-flash-lite', String(getProFallbackModel()));
+  process.env.GEMINI_PRO_FALLBACK_MODEL = 'off';
+  check('GEMINI_PRO_FALLBACK_MODEL=off disables the fallback', getProFallbackModel() === null);
+  process.env.GEMINI_PRO_FALLBACK_MODEL = 'custom-model';
+  check('GEMINI_PRO_FALLBACK_MODEL override is honoured', getProFallbackModel() === 'custom-model', String(getProFallbackModel()));
+  if (saved === undefined) delete process.env.GEMINI_PRO_FALLBACK_MODEL;
+  else process.env.GEMINI_PRO_FALLBACK_MODEL = saved;
 }
 
 async function pipelineChecks() {

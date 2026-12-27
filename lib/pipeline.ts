@@ -202,19 +202,26 @@ export async function runPipeline(role: RoleId, rawPrompt: string): Promise<Pipe
   });
 
   const model: ModelId = routing.model;
-  const modelName = model === 'pro' ? names.pro : names.flash;
+  const primaryModel = model === 'pro' ? names.pro : names.flash;
   const result = await callGemini({ model, system: SYSTEM_PROMPT, user: userPrompt });
+  // The exact model that produced the answer (may be the Pro-lane fallback model).
+  const modelName = result.ok ? result.model : primaryModel;
   const keyCount = result.keyCount;
   const keyAttempts = result.attempts;
 
-  // Record every key that failed before the loop moved on (or all keys when none worked).
-  for (const a of result.attempts) {
+  // Record every failed attempt (key + model + reason) before the loop moved on,
+  // or all of them when nothing worked.
+  result.attempts.forEach((a, idx) => {
+    const keyLevel =
+      a.reason === 'quota_exceeded' || a.reason === 'rate_limited' || a.reason === 'auth_error' || a.reason === 'network_error';
+    const isLast = idx === result.attempts.length - 1;
+    const nextStep = isLast && !result.ok ? 'no options left' : keyLevel ? 'trying next key' : 'switching model';
     addAudit(
       'GEMINI_KEY_FAIL',
-      `Key #${a.index}/${keyCount} failed (${a.reason ? FALLBACK_LABEL[a.reason] : 'error'})${a.detail ? ` — ${a.detail}` : ''} → ${a.index < keyCount ? 'trying next key' : 'no keys left'}`,
+      `Key #${a.index}/${keyCount}${a.model ? ` · ${a.model}` : ''} failed (${a.reason ? FALLBACK_LABEL[a.reason] : 'error'})${a.detail ? ` — ${a.detail}` : ''} → ${nextStep}`,
       'warn',
     );
-  }
+  });
 
   let answer: string;
   let live: boolean;
@@ -237,20 +244,23 @@ export async function runPipeline(role: RoleId, rawPrompt: string): Promise<Pipe
     }
     const keyLabel =
       keyCount > 1 ? ` via key #${result.keyIndex}/${keyCount}${result.keyIndex > 1 ? ' (automatic failover)' : ''}` : '';
+    const fallbackLabel = result.fallbackFrom
+      ? ` as the Pro-lane fallback (primary ${result.fallbackFrom} failed)`
+      : '';
     addAudit(
       'GEMINI_CALL',
-      `LIVE call to ${result.model}${keyLabel} succeeded (HTTP ${result.httpStatus}) — ${inputTokens} input tokens, ${outputTokens} output tokens${estimated ? ' (token counts partly estimated)' : ''}`,
+      `LIVE call to ${result.model}${fallbackLabel}${keyLabel} succeeded (HTTP ${result.httpStatus}) — ${inputTokens} input tokens, ${outputTokens} output tokens${estimated ? ' (token counts partly estimated)' : ''}`,
       'ok',
     );
   } else {
     live = false;
     fallbackReason = result.reason;
     fallbackDetail =
-      keyCount > 1
-        ? `All ${keyCount} Gemini API keys failed — ${result.attempts
+      result.attempts.length > 1
+        ? `All ${result.attempts.length} attempts failed — ${result.attempts
             .map(
               (a) =>
-                `key #${a.index}: ${a.reason ? FALLBACK_LABEL[a.reason] : 'error'}${a.detail ? ` (${a.detail})` : ''}`,
+                `key #${a.index}${a.model ? ` (${a.model})` : ''}: ${a.reason ? FALLBACK_LABEL[a.reason] : 'error'}${a.detail ? ` (${a.detail})` : ''}`,
             )
             .join(' | ')}`
         : result.detail;
@@ -258,15 +268,22 @@ export async function runPipeline(role: RoleId, rawPrompt: string): Promise<Pipe
     inputTokens = estimateTokens(SYSTEM_PROMPT + userPrompt);
     outputTokens = estimateTokens(answer);
     estimated = true;
-    addAudit(
-      'GEMINI_FALLBACK',
-      keyCount > 1
-        ? `All ${keyCount} API keys failed (${result.attempts
-            .map((a) => `#${a.index} ${a.reason ? FALLBACK_LABEL[a.reason] : 'error'}`)
-            .join('; ')}) — using transparent local simulation; per-key results shown in the chat box`
-        : `${FALLBACK_LABEL[result.reason]} — ${result.detail} → using transparent local simulation; UI labelled SIMULATED`,
-      'warn',
-    );
+    if (result.attempts.length > 1) {
+      const perAttempt = result.attempts
+        .map((a) => `#${a.index}${a.model ? ` ${a.model}` : ''} ${a.reason ? FALLBACK_LABEL[a.reason] : 'error'}`)
+        .join('; ');
+      addAudit(
+        'GEMINI_FALLBACK',
+        `All ${result.attempts.length} attempts failed (${perAttempt}) — using transparent local simulation; per-attempt results shown in the chat box`,
+        'warn',
+      );
+    } else {
+      addAudit(
+        'GEMINI_FALLBACK',
+        `${FALLBACK_LABEL[result.reason]} — ${result.detail} → using transparent local simulation; UI labelled SIMULATED`,
+        'warn',
+      );
+    }
   }
 
   const usage: Usage = {
@@ -275,10 +292,14 @@ export async function runPipeline(role: RoleId, rawPrompt: string): Promise<Pipe
     totalTokens: inputTokens + outputTokens,
     estimated,
   };
-  const { cost, baselineProCost, savings } = computeCost(model, inputTokens, outputTokens);
+  // Price the tokens at the model that actually answered: the Flash-lane model
+  // uses Flash prices; the Pro-lane primary (and any other premium fallback)
+  // uses Pro prices. The baseline is always the Pro-lane primary's price list.
+  const actualPricingLane: ModelId = modelName === names.flash ? 'flash' : 'pro';
+  const { cost, baselineProCost, savings } = computeCost(actualPricingLane, inputTokens, outputTokens);
   addAudit(
     'COST',
-    `${modelName} · ${usage.totalTokens} tokens · actual $${cost.toFixed(6)} vs always-Pro $${baselineProCost.toFixed(6)} → saved $${savings.toFixed(6)}`,
+    `${modelName} · ${usage.totalTokens} tokens · actual $${cost.toFixed(6)} vs always-Pro-lane $${baselineProCost.toFixed(6)} → saved $${savings.toFixed(6)}`,
     'info',
   );
   addAudit('RESPONSE', `Response delivered to the chat UI (${live ? 'live Gemini' : `simulated fallback: ${fallbackReason}`})`, live ? 'ok' : 'warn');
@@ -307,6 +328,8 @@ export async function runPipeline(role: RoleId, rawPrompt: string): Promise<Pipe
     keyIndex: result.ok ? result.keyIndex : undefined,
     keyCount,
     keyAttempts,
+    laneFallback: Boolean(result.ok && result.fallbackFrom),
+    fallbackFromModel: result.ok ? result.fallbackFrom : undefined,
     redactions: redaction.redactions,
     redactedContext: context,
     fetched,

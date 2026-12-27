@@ -473,7 +473,7 @@ export function ModelMachine({
   if (matched && (phase === 'thinking' || phase === 'replied' || phase === 'sent')) {
     pill = live ? (
       <span className="live-pill live">
-        ● LIVE GEMINI
+        ● LIVE{result?.laneFallback ? ' ↪ FALLBACK' : ''} GEMINI
         {result?.keyCount && result.keyCount > 1 && result.keyIndex ? ` · KEY ${result.keyIndex}/${result.keyCount}` : ''}
       </span>
     ) : (
@@ -509,6 +509,11 @@ export function ModelMachine({
         </div>
         {matched && (phase === 'replied' || phase === 'sent') && usage ? (
           <div className="machine-kv">
+            {result?.laneFallback ? (
+              <>
+                ↪ fallback <b>{result.modelName}</b> answered ·{' '}
+              </>
+            ) : null}
             <b>{fmtInt(usage.inputTokens)}</b> in / <b>{fmtInt(usage.outputTokens)}</b> out
             {result?.cost != null ? ` · cost ${fmtCost(result.cost)}` : ''}
             {!live && result?.fallbackReason ? ` · ${FALLBACK_LABEL[result.fallbackReason]}` : ''}

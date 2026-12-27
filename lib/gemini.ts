@@ -25,6 +25,30 @@ export function getModelNames(): { flash: string; pro: string } {
 }
 
 /**
+ * Optional fallback model for the Pro lane. The frontier model (gemini-4-hydrogen
+ * on the free tier) is great when it responds quickly, but its free-tier latency
+ * swings from ~4 s to 55 s+. If it errors, is overloaded or misses the primary
+ * timeout, the Pro lane transparently falls back to this fast model and the UI
+ * shows the exact model that actually answered.
+ *   unset            → default 'gemini-3.5-flash-lite'
+ *   off | none | ""  → no fallback model (primary only + key loop)
+ */
+export function getProFallbackModel(): string | null {
+  const raw = process.env.GEMINI_PRO_FALLBACK_MODEL;
+  if (raw === undefined) return 'gemini-3.5-flash-lite';
+  const v = raw.trim();
+  if (!v || ['off', 'none', 'false'].includes(v.toLowerCase())) return null;
+  return v;
+}
+
+function envMs(name: string, fallback: number): number {
+  const raw = process.env[name];
+  if (!raw) return fallback;
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 500 ? Math.floor(n) : fallback;
+}
+
+/**
  * Thinking level for the generation call. Gemini 4 Hydrogen thinks before it
  * answers (thinking tokens are billed as output) and on its default level a
  * complex answer can take 15–45 s. "low" keeps the Pro lane interactive
@@ -75,8 +99,10 @@ export type GeminiResult =
       /** 1-based index of the key that succeeded */
       keyIndex: number;
       keyCount: number;
-      /** Keys that failed before this one succeeded (empty if the first key worked) */
+      /** Failed attempts (key + model) before this success (empty if the first attempt worked) */
       attempts: KeyAttempt[];
+      /** Set when the Pro lane's primary model failed and a fallback model answered instead */
+      fallbackFrom?: string;
     }
   | {
       ok: false;
@@ -103,10 +129,9 @@ function compactDetail(text: string, max = 240): string {
 
 async function callSingleKey(
   key: string,
-  opts: { model: ModelId; system: string; user: string; timeoutMs: number },
+  opts: { modelName: string; system: string; user: string; timeoutMs: number },
 ): Promise<SingleKeyResult> {
-  const names = getModelNames();
-  const modelName = opts.model === 'pro' ? names.pro : names.flash;
+  const modelName = opts.modelName;
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelName)}:generateContent`;
 
   const controller = new AbortController();
@@ -234,9 +259,31 @@ async function callSingleKey(
   };
 }
 
+/** Errors caused by the key/account → rotate to the next key with the same model. */
+function isKeyLevelError(reason: FallbackReason): boolean {
+  return reason === 'quota_exceeded' || reason === 'rate_limited' || reason === 'auth_error' || reason === 'network_error';
+}
+
 /**
- * Call Gemini, looping through the key pool until one succeeds. Every failure
- * is recorded per key; the caller receives the full attempt list either way.
+ * Call Gemini with a bounded, free-tier-friendly strategy:
+ *
+ *   - Pro lane tries its primary model (gemini-4-hydrogen) first, with a short
+ *     per-attempt cap (GEMINI_PRO_TIMEOUT_MS, default 10 s). Free-tier latency of
+ *     that reasoning model swings from ~4 s to 55 s+, so waiting longer than
+ *     that just makes the demo feel stuck.
+ *   - KEY-level errors (quota, rate limit, invalid key, network) → next API key
+ *     in the pool, same model. Each account/project has its own quota.
+ *   - MODEL-level errors (timeout, overloaded, model error) → next model in the
+ *     lane's chain: for the Pro lane that is the fast fallback model
+ *     (GEMINI_PRO_FALLBACK_MODEL, default gemini-3.5-flash-lite), starting again
+ *     from key #1 — its quotas are separate, and the UI reports the exact model
+ *     that actually answered.
+ *   - The whole loop stays inside GEMINI_TOTAL_BUDGET_MS (default 34 s), which
+ *     keeps Vercel's free Hobby plan (60 s function limit) and the browser
+ *     waiting state comfortable even when every key/model fails.
+ *
+ * Every failed attempt is recorded with its key number, model and reason; if
+ * all attempts fail the chat box lists each one and a simulated answer is shown.
  */
 export async function callGemini(opts: {
   model: ModelId;
@@ -256,14 +303,32 @@ export async function callGemini(opts: {
     };
   }
 
-  // With several keys, keep each attempt short enough that trying all of them
-  // stays inside the function timeout (60 s); a single key keeps the full 40 s.
-  const perKeyTimeoutMs =
-    opts.timeoutMs ?? (keyCount > 1 ? Math.max(12000, Math.min(30000, Math.floor(50000 / keyCount))) : 40000);
+  const names = getModelNames();
+  const primaryModel = opts.model === 'pro' ? names.pro : names.flash;
+  const proFallback = opts.model === 'pro' ? getProFallbackModel() : null;
+  const targets: string[] =
+    opts.model === 'pro' && proFallback && proFallback !== primaryModel ? [primaryModel, proFallback] : [primaryModel];
+
+  const totalBudgetMs = envMs('GEMINI_TOTAL_BUDGET_MS', 34000);
+  const primaryCapMs =
+    opts.model === 'pro' ? envMs('GEMINI_PRO_TIMEOUT_MS', 10000) : envMs('GEMINI_FLASH_TIMEOUT_MS', 30000);
+  const fallbackCapMs = envMs('GEMINI_PRO_FALLBACK_TIMEOUT_MS', 15000);
+  const startedAt = Date.now();
 
   const attempts: KeyAttempt[] = [];
-  for (let i = 0; i < keys.length; i++) {
-    const r = await callSingleKey(keys[i], { model: opts.model, system: opts.system, user: opts.user, timeoutMs: perKeyTimeoutMs });
+  let modelIdx = 0;
+  let keyIdx = 0;
+  let lastHttpStatus: number | undefined;
+
+  while (modelIdx < targets.length) {
+    const remaining = totalBudgetMs - (Date.now() - startedAt);
+    if (remaining <= 500) break;
+    const modelName = targets[modelIdx];
+    const key = keys[keyIdx];
+    const cap = modelIdx === 0 ? primaryCapMs : fallbackCapMs;
+    const timeoutMs = opts.timeoutMs ?? Math.max(2500, Math.min(cap, remaining));
+
+    const r = await callSingleKey(key, { modelName, system: opts.system, user: opts.user, timeoutMs });
     if (r.ok) {
       return {
         ok: true,
@@ -272,22 +337,39 @@ export async function callGemini(opts: {
         outputTokens: r.outputTokens,
         model: r.model,
         httpStatus: r.httpStatus,
-        keyIndex: i + 1,
+        keyIndex: keyIdx + 1,
         keyCount,
         attempts,
+        fallbackFrom: modelIdx > 0 ? primaryModel : undefined,
       };
     }
-    attempts.push({ index: i + 1, ok: false, reason: r.reason, detail: r.detail });
-    // Any error on this key → continue the loop with the next key.
+    lastHttpStatus = r.httpStatus;
+    attempts.push({ index: keyIdx + 1, ok: false, reason: r.reason, detail: r.detail, model: modelName });
+
+    if (isKeyLevelError(r.reason)) {
+      // Key/account problem → next key, same model.
+      keyIdx += 1;
+      if (keyIdx >= keys.length) {
+        // Every key failed on this model → move to the next model (separate quotas).
+        modelIdx += 1;
+        keyIdx = 0;
+      }
+    } else {
+      // Model problem (timeout / overloaded / model error) → another key would
+      // hit the same slow or broken model, so switch to the next model instead.
+      modelIdx += 1;
+      keyIdx = 0;
+    }
   }
 
   const last = attempts[attempts.length - 1];
   return {
     ok: false,
-    // With multiple keys, prefer a quota/auth reason if any key reported one,
-    // otherwise the last failure; the chat box always lists every attempt.
-    reason: attempts.find((a) => a.reason === 'quota_exceeded')?.reason ?? last.reason ?? 'model_error',
-    detail: last.detail ?? 'All Gemini API keys failed.',
+    // Prefer a quota reason when any key reported one; otherwise the last failure.
+    // The chat box always lists every attempt with its key and model.
+    reason: attempts.find((a) => a.reason === 'quota_exceeded')?.reason ?? last?.reason ?? 'model_error',
+    detail: last?.detail ?? 'All Gemini attempts failed.',
+    httpStatus: lastHttpStatus,
     keyCount,
     attempts,
   };
