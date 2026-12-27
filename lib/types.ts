@@ -230,6 +230,8 @@ export interface PipelineResult {
   denied: boolean;
   answer: string;
   model?: ModelId;
+  /** Exact Gemini model id used for this lane (e.g. gemini-3.5-flash-lite). */
+  modelName?: string;
   routing?: RouteDecision;
   live?: boolean;
   fallbackReason?: FallbackReason;

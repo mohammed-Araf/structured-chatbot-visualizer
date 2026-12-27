@@ -1,7 +1,7 @@
 'use client';
 
 import type { ReactNode } from 'react';
-import { clamp, fmtCost, fmtInt } from '@/lib/format';
+import { clamp, fmtCost, fmtInt, prettyModelName } from '@/lib/format';
 import { rolePersona, ROLES } from '@/lib/rbac';
 import { FALLBACK_LABEL } from '@/lib/router';
 import type { HealthResult, ModelId, PipelineResult, RoleId } from '@/lib/types';
@@ -361,14 +361,14 @@ export function RouterMachine({ phase, result, progress }: { phase: RouterPhase;
                 <div className="gauge-thresh" style={{ left: '50%' }} />
               </div>
               <div className="gauge-labels">
-                <span>simple → ⚡ FLASH</span>
+                <span>simple → ⚡ FLASH LANE</span>
                 <span>threshold {routing?.threshold ?? 2}</span>
-                <span>complex → 🧠 PRO</span>
+                <span>complex → 🧠 PRO LANE</span>
               </div>
             </div>
             {showDecision && model ? (
               <span className={`decision-chip ${model}`}>
-                {model === 'pro' ? '🧠 Gemini Pro' : '⚡ Gemini Flash'}
+                {model === 'pro' ? '🧠 Pro lane' : '⚡ Flash lane'}
                 <span className="mono-chip">score {routing?.score ?? 0}</span>
               </span>
             ) : (
@@ -414,8 +414,8 @@ export function ModelMachine({
   dimmed: boolean;
 }) {
   const rect = MACHINES[lane];
-  const title = lane === 'flash' ? 'Gemini Flash' : 'Gemini Pro';
-  const modelName = health ? (lane === 'flash' ? health.flashModel : health.proModel) : lane === 'flash' ? 'gemini-3.5-flash-lite' : 'gemini-pro-latest';
+  const modelName = health ? (lane === 'flash' ? health.flashModel : health.proModel) : lane === 'flash' ? 'gemini-3.5-flash-lite' : 'gemini-4-hydrogen';
+  const title = prettyModelName(modelName);
   const matched = Boolean(result && !result.denied && result.model === lane);
   const active = phase !== 'idle';
   const live = Boolean(result?.live);
@@ -462,7 +462,7 @@ export function ModelMachine({
         </span>
         <div className="machine-titles">
           <div className="machine-title">{title}</div>
-          <div className="machine-sub">external · google api</div>
+          <div className="machine-sub">{lane === 'flash' ? 'flash lane · cheap + fast' : 'pro lane · frontier model'}</div>
         </div>
       </div>
       <div className="machine-body">
@@ -484,7 +484,7 @@ export function ModelMachine({
             {!live && result?.fallbackReason ? ` · ${FALLBACK_LABEL[result.fallbackReason]}` : ''}
           </div>
         ) : (
-          <div className="machine-kv">Outside our infrastructure — reached over the public internet. {lane === 'pro' ? 'Pro costs ~6× more per token than Flash.' : 'Flash is the cheap, fast lane.'}</div>
+          <div className="machine-kv">Outside our infrastructure — reached over the public internet. {lane === 'pro' ? 'Pro lane: premium model, ~5× Flash’s input price.' : 'Flash lane: cheap, fast, high free-tier limits.'}</div>
         )}
       </div>
       <div className="rivets">

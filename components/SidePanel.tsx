@@ -74,14 +74,14 @@ export function SidePanel({ open, tab, onTab, onClose, session, role, health, on
           <>
             <div className="panel-note">
               Live numbers for the <b>{meta.label}</b> session. <b>Savings</b> = what the same tokens would have cost on
-              Gemini Pro minus what we actually paid.
+              the Pro-lane model minus what we actually paid.
             </div>
             <div className="stat-grid">
               <div className="stat-card highlight wide">
-                <div className="stat-label">Cumulative savings vs always-Pro</div>
+                <div className="stat-label">Cumulative savings vs always-Pro lane</div>
                 <div className="stat-value">{fmtCost(session.totalSavings)}</div>
                 <div className="stat-note">
-                  Always-Pro baseline {fmtCost(session.totalProBaseline)} · actually paid {fmtCost(session.totalCost)}
+                  Always-Pro-lane baseline {fmtCost(session.totalProBaseline)} · actually paid {fmtCost(session.totalCost)}
                 </div>
               </div>
               <div className="stat-card">
@@ -110,9 +110,9 @@ export function SidePanel({ open, tab, onTab, onClose, session, role, health, on
                 <div className="stat-note">sum of Gemini token costs</div>
               </div>
               <div className="stat-card">
-                <div className="stat-label">Always-Pro baseline</div>
+                <div className="stat-label">Always-Pro lane baseline</div>
                 <div className="stat-value">{fmtCost(session.totalProBaseline)}</div>
-                <div className="stat-note">same tokens priced at Pro</div>
+                <div className="stat-note">same tokens priced at the Pro-lane model</div>
               </div>
             </div>
 
@@ -120,7 +120,7 @@ export function SidePanel({ open, tab, onTab, onClose, session, role, health, on
               <div className="stat-card wide" style={{ background: '#fff' }}>
                 <div className="stat-label">Last routed request</div>
                 <div className="stat-value small">
-                  {last.model === 'pro' ? '🧠 Gemini Pro' : '⚡ Gemini Flash'} · {last.live ? 'LIVE' : 'SIMULATED'}
+                  {last.model === 'pro' ? '🧠' : '⚡'} {last.modelName ?? (last.model === 'pro' ? 'Pro lane' : 'Flash lane')} · {last.live ? 'LIVE' : 'SIMULATED'}
                 </div>
                 <div className="stat-note">
                   {last.usage ? `${fmtInt(last.usage.inputTokens)} in / ${fmtInt(last.usage.outputTokens)} out tokens` : 'no tokens'}
@@ -139,9 +139,9 @@ export function SidePanel({ open, tab, onTab, onClose, session, role, health, on
 
             <div className="panel-note">
               Price table (USD per 1M tokens): Flash ${health?.pricing.flashIn ?? 0.3} in / ${health?.pricing.flashOut ?? 2.5}{' '}
-              out · Pro ${health?.pricing.proIn ?? 2} in / ${health?.pricing.proOut ?? 12} out. Models:{' '}
+              out · Pro ${health?.pricing.proIn ?? 1.5} in / ${health?.pricing.proOut ?? 7.5} out. Models:{' '}
               <span className="mono-chip">{health?.flashModel ?? 'gemini-3.5-flash-lite'}</span>{' '}
-              <span className="mono-chip">{health?.proModel ?? 'gemini-pro-latest'}</span>
+              <span className="mono-chip">{health?.proModel ?? 'gemini-4-hydrogen'}</span>
             </div>
           </>
         ) : null}

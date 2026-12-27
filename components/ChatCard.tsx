@@ -1,7 +1,7 @@
 'use client';
 
 import { useEffect, useRef, useState, type CSSProperties } from 'react';
-import { fmtCost, fmtInt, fmtTime } from '@/lib/format';
+import { fmtCost, fmtInt, fmtTime, prettyModelName } from '@/lib/format';
 import type { Player } from '@/lib/player';
 import { PRESETS } from '@/lib/presets';
 import { ROLE_ORDER, ROLES, rolePersona } from '@/lib/rbac';
@@ -41,6 +41,36 @@ function RunningBubble({ player }: { player: Player }) {
   );
 }
 
+/** Minimal safe markdown for model answers: bold, inline code, headings, bullets. */
+function renderInline(text: string, keyPrefix: string) {
+  const parts = text.split(/(\*\*[^*]+\*\*|`[^`]+`)/g).filter((p) => p !== '');
+  return parts.map((part, i) => {
+    const key = `${keyPrefix}-${i}`;
+    if (part.length > 4 && part.startsWith('**') && part.endsWith('**')) return <b key={key}>{part.slice(2, -2)}</b>;
+    if (part.length > 2 && part.startsWith('`') && part.endsWith('`')) return <code key={key}>{part.slice(1, -1)}</code>;
+    return <span key={key}>{part}</span>;
+  });
+}
+
+function RichText({ text }: { text: string }) {
+  const lines = text.replace(/\r\n/g, '\n').split('\n');
+  return (
+    <>
+      {lines.map((line, i) => {
+        const trimmed = line.trim();
+        if (trimmed === '') return <div key={i} className="md-gap" />;
+        const heading = trimmed.match(/^#{1,4}\s+(.*)$/);
+        if (heading) return <div key={i} className="md-h">{renderInline(heading[1], `h${i}`)}</div>;
+        const bullet = trimmed.match(/^[*•-]\s+(.*)$/);
+        if (bullet) return <div key={i} className="md-li">• {renderInline(bullet[1], `b${i}`)}</div>;
+        const numbered = trimmed.match(/^(\d+)[.)]\s+(.*)$/);
+        if (numbered) return <div key={i} className="md-li">{numbered[1]}. {renderInline(numbered[2], `n${i}`)}</div>;
+        return <div key={i}>{renderInline(line, `l${i}`)}</div>;
+      })}
+    </>
+  );
+}
+
 function AssistantBubble({ msg }: { msg: ChatMessage }) {
   const r = msg.result;
   if (msg.error) {
@@ -67,7 +97,9 @@ function AssistantBubble({ msg }: { msg: ChatMessage }) {
       <div className="msg-meta">
         {r.persona.name} · {r.denied ? 'guardrail response' : r.live ? 'live Gemini response' : 'simulated response'}
       </div>
-      <div className="msg-bubble">{r.answer}</div>
+      <div className="msg-bubble">
+        <RichText text={r.answer} />
+      </div>
       <div className="msg-badges">
         {r.denied ? (
           <>
@@ -78,8 +110,8 @@ function AssistantBubble({ msg }: { msg: ChatMessage }) {
           </>
         ) : (
           <>
-            <span className={`badge ${r.model === 'pro' ? 'orange' : 'mint'}`}>
-              {r.model === 'pro' ? '🧠 Gemini Pro' : '⚡ Gemini Flash'}
+            <span className={`badge ${r.model === 'pro' ? 'orange' : 'mint'}`} title={r.modelName ? `Model: ${r.modelName}` : undefined}>
+              {r.model === 'pro' ? '🧠' : '⚡'} {r.modelName ? prettyModelName(r.modelName) : r.model === 'pro' ? 'Pro lane' : 'Flash lane'}
             </span>
             {r.live ? (
               <span className="badge solid-ok">● LIVE GEMINI</span>
@@ -95,9 +127,9 @@ function AssistantBubble({ msg }: { msg: ChatMessage }) {
             ) : null}
             {r.cost != null ? <span className="badge yellow">cost {fmtCost(r.cost)}</span> : null}
             {r.savings != null && r.savings > 0 ? (
-              <span className="badge violet">saved {fmtCost(r.savings)} vs always-Pro</span>
+              <span className="badge violet">saved {fmtCost(r.savings)} vs always-Pro lane</span>
             ) : null}
-            {r.savings === 0 && r.model === 'pro' ? <span className="badge">Pro chosen — no Flash saving</span> : null}
+            {r.savings === 0 && r.model === 'pro' ? <span className="badge">Pro lane chosen — no Flash saving</span> : null}
             {redacted > 0 ? <span className="badge orange">🕵️ {redacted} PII value(s) masked</span> : null}
             {rows > 0 ? <span className="badge">{rows} row(s) fetched</span> : null}
           </>
@@ -276,7 +308,7 @@ export function ChatCard({ role, session, busy, pending, player, onRoleChange, o
       </div>
       <div className="chat-foot">
         <span>
-          {session.requestCount} request(s) · saved {fmtCost(session.totalSavings)} vs Pro
+          {session.requestCount} request(s) · saved {fmtCost(session.totalSavings)} vs Pro lane
         </span>
         <span>history kept per role</span>
       </div>

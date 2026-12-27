@@ -6,13 +6,31 @@ import type { FallbackReason, ModelId } from './types';
  */
 
 export function getModelNames(): { flash: string; pro: string } {
-  // Defaults are models that are actually available to new API keys today.
-  // (gemini-2.5-flash / gemini-2.5-pro now return 404 for new users.)
-  // Override with GEMINI_FLASH_MODEL / GEMINI_PRO_MODEL when Google rotates models.
+  // Defaults are models that Google's FREE tier lets this project test today:
+  //   Flash lane: gemini-3.5-flash-lite (15 RPM / 500 RPD, fast)
+  //   Pro lane:   gemini-4-hydrogen     (5 RPM / 20 RPD, frontier model)
+  // (gemini-2.5-* now return 404 for new keys, and gemini-pro-latest has ZERO
+  // free-tier quota — set GEMINI_PRO_MODEL=gemini-pro-latest once billing is on.)
   return {
     flash: process.env.GEMINI_FLASH_MODEL?.trim() || 'gemini-3.5-flash-lite',
-    pro: process.env.GEMINI_PRO_MODEL?.trim() || 'gemini-pro-latest',
+    pro: process.env.GEMINI_PRO_MODEL?.trim() || 'gemini-4-hydrogen',
   };
+}
+
+/**
+ * Thinking level for the generation call. Gemini 4 Hydrogen thinks before it
+ * answers (thinking tokens are billed as output) and on its default level a
+ * complex answer can take 15–45 s. "low" keeps the Pro lane interactive
+ * (typically 3–10 s) while still allowing a few hundred thinking tokens.
+ * Set GEMINI_THINKING_LEVEL=default to omit the parameter (slowest), or
+ * low | medium | high. Note: older "thinkingBudget" is rejected by the
+ * flash-lite models, so we use thinkingLevel for both lanes.
+ */
+function thinkingConfig(): Record<string, unknown> | null {
+  const raw = (process.env.GEMINI_THINKING_LEVEL ?? 'low').trim().toLowerCase();
+  if (raw === 'default' || raw === 'off' || raw === 'none') return null;
+  if (raw === 'low' || raw === 'medium' || raw === 'high') return { thinkingLevel: raw };
+  return { thinkingLevel: 'low' };
 }
 
 export function isKeyConfigured(): boolean {
@@ -65,6 +83,14 @@ export async function callGemini(opts: {
 
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), opts.timeoutMs ?? 40000);
+  const thinking = thinkingConfig();
+  const generationConfig: Record<string, unknown> = {
+    temperature: 0.3,
+    // Enough room for thinking tokens + the answer on reasoning models.
+    maxOutputTokens: 4096,
+    topP: 0.9,
+  };
+  if (thinking) generationConfig.thinkingConfig = thinking;
 
   let res: Response;
   try {
@@ -77,11 +103,7 @@ export async function callGemini(opts: {
       body: JSON.stringify({
         systemInstruction: { parts: [{ text: opts.system }] },
         contents: [{ role: 'user', parts: [{ text: opts.user }] }],
-        generationConfig: {
-          temperature: 0.3,
-          maxOutputTokens: 1200,
-          topP: 0.9,
-        },
+        generationConfig,
       }),
       signal: controller.signal,
       cache: 'no-store',

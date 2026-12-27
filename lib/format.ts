@@ -67,3 +67,12 @@ export function clamp(n: number, lo: number, hi: number): number {
 export function truncate(s: string, n: number): string {
   return s.length > n ? `${s.slice(0, n - 1)}…` : s;
 }
+
+/** "gemini-3.5-flash-lite" → "Gemini 3.5 Flash Lite" */
+export function prettyModelName(id: string): string {
+  return id
+    .split(/[-_]/)
+    .filter(Boolean)
+    .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
+    .join(' ');
+}

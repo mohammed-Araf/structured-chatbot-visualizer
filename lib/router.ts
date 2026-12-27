@@ -15,17 +15,19 @@ export const FALLBACK_LABEL: Record<FallbackReason, string> = {
  * Gemini API list prices (USD per 1M tokens, standard paid tier, text).
  * Checked against https://ai.google.dev/gemini-api/docs/pricing (Dec 2026):
  *   - Flash lane default `gemini-3.5-flash-lite`: $0.30 in / $2.50 out
- *   - Pro lane default `gemini-pro-latest` (current Pro pricing, Gemini 3.1 Pro
- *     Preview at time of writing): $2.00 in / $12.00 out for prompts ≤ 200k
- * Flash is dramatically cheaper than Pro — that gap is the whole point of
- * routing simple prompts to Flash and only complex ones to Pro.
- * Update these if Google changes its pricing or you change the default models.
+ *   - Pro lane default `gemini-4-hydrogen` (the strongest model Google's FREE
+ *     tier lets this project test): $1.50 in / $7.50 out
+ *   - Optional literal Pro model `gemini-pro-latest` (Gemini 3.1 Pro, NOT on the
+ *     free tier): $2.00 in / $12.00 out for prompts ≤ 200k
+ * The Flash lane is much cheaper than the Pro lane — that gap is the whole
+ * point of routing simple prompts to Flash and only complex ones to Pro.
+ * Update these if Google changes pricing or you change the default models.
  */
 export const PRICING: PricingTable = {
   flashIn: 0.3,
   flashOut: 2.5,
-  proIn: 2.0,
-  proOut: 12.0,
+  proIn: 1.5,
+  proOut: 7.5,
 };
 
 export const ROUTE_THRESHOLD = 2;
@@ -89,7 +91,9 @@ export function routeModel(prompt: string, intent: ParsedIntent, contextRowCount
     reasons.push(`${s.points > 0 ? '+' : ''}${s.points} · ${s.label}`);
   }
   if (reasons.length === 0) reasons.push('+0 · no complexity signals — simple lookup / short generation');
-  reasons.push(`Complexity score ${score} vs threshold ${ROUTE_THRESHOLD} → route to Gemini ${model === 'pro' ? 'Pro' : 'Flash'}`);
+  reasons.push(
+    `Complexity score ${score} vs threshold ${ROUTE_THRESHOLD} → ${model === 'pro' ? 'complex prompt → Pro lane' : 'simple prompt → Flash lane'}`,
+  );
 
   return { model, score, threshold: ROUTE_THRESHOLD, signals, reasons, wordCount };
 }

@@ -1,4 +1,5 @@
 import { colLetter, getTable } from './data';
+import { prettyModelName } from './format';
 import { FALLBACK_LABEL } from './router';
 import type { ModelId, PipelineResult, SelectionRun } from './types';
 import { PIPE_IDS, dbPipeId } from './world';
@@ -73,8 +74,9 @@ export function buildTimeline(result: PipelineResult): Timeline {
 
   const isPro = result.model === 'pro';
   const modelKey = isPro ? 'pro' : 'flash';
-  const modelPretty = isPro ? 'Gemini Pro' : 'Gemini Flash';
-  const modelName = isPro ? 'gemini-pro' : 'gemini-flash';
+  const laneName = isPro ? 'Pro lane' : 'Flash lane';
+  const exactModel = result.modelName ?? (isPro ? 'gemini-4-hydrogen' : 'gemini-3.5-flash-lite');
+  const lanePretty = prettyModelName(exactModel);
 
   add('emit', 1700, 'Prompt packet leaves the Chat UI', 'gateway', {
     packetPathId: PIPE_IDS.chatToGateway,
@@ -164,13 +166,13 @@ export function buildTimeline(result: PipelineResult): Timeline {
     packetSub: `${rowCount} row(s) · PII masked`,
   });
 
-  add('route', 2300, `Router weighs prompt complexity → ${modelPretty}`, 'router', { model: result.model });
+  add('route', 2300, `Router weighs prompt complexity → ${laneName} · ${lanePretty}`, 'router', { model: result.model });
 
-  add('to_model', 2500, `API call crosses the internet boundary → ${modelPretty}`, modelKey, {
+  add('to_model', 2500, `API call crosses the internet boundary → ${lanePretty}`, modelKey, {
     packetPathId: isPro ? PIPE_IDS.routerToPro : PIPE_IDS.routerToFlash,
     packetKind: 'call',
     packetLabel: 'API CALL',
-    packetSub: `to ${modelName}`,
+    packetSub: `to ${exactModel}`,
     model: result.model,
   });
 
@@ -178,7 +180,7 @@ export function buildTimeline(result: PipelineResult): Timeline {
     'model',
     1900,
     result.live
-      ? `${modelPretty} is generating the answer…`
+      ? `${lanePretty} is generating the answer…`
       : `Gemini unavailable (${result.fallbackReason ? FALLBACK_LABEL[result.fallbackReason] : 'error'}) → simulated answer`,
     modelKey,
     { model: result.model },
@@ -188,7 +190,7 @@ export function buildTimeline(result: PipelineResult): Timeline {
     packetPathId: isPro ? PIPE_IDS.proReturn : PIPE_IDS.flashReturn,
     packetKind: 'completion',
     packetLabel: 'COMPLETION',
-    packetSub: result.live ? `live from ${modelName}` : 'SIMULATED — not from Gemini',
+    packetSub: result.live ? `live from ${exactModel}` : 'SIMULATED — not from Gemini',
     model: result.model,
   });
 

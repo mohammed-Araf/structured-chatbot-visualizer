@@ -246,6 +246,7 @@ export async function runPipeline(role: RoleId, rawPrompt: string): Promise<Pipe
     denied: false,
     answer,
     model,
+    modelName,
     routing,
     live,
     fallbackReason,
