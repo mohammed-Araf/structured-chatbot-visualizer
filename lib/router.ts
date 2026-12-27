@@ -7,20 +7,25 @@ export const FALLBACK_LABEL: Record<FallbackReason, string> = {
   auth_error: 'Gemini rejected the API key',
   timeout: 'Gemini request timed out',
   network_error: 'Could not reach Gemini',
+  overloaded: 'Gemini is overloaded (high demand)',
   model_error: 'Gemini returned an error',
 };
 
 /**
  * Gemini API list prices (USD per 1M tokens, standard paid tier, text).
+ * Checked against https://ai.google.dev/gemini-api/docs/pricing (Dec 2026):
+ *   - Flash lane default `gemini-3.5-flash-lite`: $0.30 in / $2.50 out
+ *   - Pro lane default `gemini-pro-latest` (current Pro pricing, Gemini 3.1 Pro
+ *     Preview at time of writing): $2.00 in / $12.00 out for prompts ≤ 200k
  * Flash is dramatically cheaper than Pro — that gap is the whole point of
  * routing simple prompts to Flash and only complex ones to Pro.
- * Update these if Google changes its pricing.
+ * Update these if Google changes its pricing or you change the default models.
  */
 export const PRICING: PricingTable = {
   flashIn: 0.3,
   flashOut: 2.5,
-  proIn: 1.25,
-  proOut: 10.0,
+  proIn: 2.0,
+  proOut: 12.0,
 };
 
 export const ROUTE_THRESHOLD = 2;

@@ -27,6 +27,7 @@ export type FallbackReason =
   | 'auth_error'
   | 'timeout'
   | 'network_error'
+  | 'overloaded'
   | 'model_error';
 
 export type CellValue = string | number;

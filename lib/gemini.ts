@@ -6,9 +6,12 @@ import type { FallbackReason, ModelId } from './types';
  */
 
 export function getModelNames(): { flash: string; pro: string } {
+  // Defaults are models that are actually available to new API keys today.
+  // (gemini-2.5-flash / gemini-2.5-pro now return 404 for new users.)
+  // Override with GEMINI_FLASH_MODEL / GEMINI_PRO_MODEL when Google rotates models.
   return {
-    flash: process.env.GEMINI_FLASH_MODEL?.trim() || 'gemini-2.5-flash',
-    pro: process.env.GEMINI_PRO_MODEL?.trim() || 'gemini-2.5-pro',
+    flash: process.env.GEMINI_FLASH_MODEL?.trim() || 'gemini-3.5-flash-lite',
+    pro: process.env.GEMINI_PRO_MODEL?.trim() || 'gemini-pro-latest',
   };
 }
 
@@ -34,6 +37,13 @@ export type GeminiResult =
 
 export { FALLBACK_LABEL } from './router';
 
+/** Keep upstream error text short and single-line for the UI and audit log. */
+function compactDetail(text: string, max = 240): string {
+  const oneLine = text.replace(/\s+/g, ' ').trim();
+  if (oneLine.length <= max) return oneLine;
+  return `${oneLine.slice(0, max - 1)}…`;
+}
+
 export async function callGemini(opts: {
   model: ModelId;
   system: string;
@@ -54,7 +64,7 @@ export async function callGemini(opts: {
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelName)}:generateContent`;
 
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), opts.timeoutMs ?? 25000);
+  const timeout = setTimeout(() => controller.abort(), opts.timeoutMs ?? 40000);
 
   let res: Response;
   try {
@@ -69,7 +79,7 @@ export async function callGemini(opts: {
         contents: [{ role: 'user', parts: [{ text: opts.user }] }],
         generationConfig: {
           temperature: 0.3,
-          maxOutputTokens: 700,
+          maxOutputTokens: 1200,
           topP: 0.9,
         },
       }),
@@ -80,7 +90,7 @@ export async function callGemini(opts: {
     clearTimeout(timeout);
     const isAbort = err instanceof DOMException && err.name === 'AbortError';
     return isAbort
-      ? { ok: false, reason: 'timeout', detail: `No response from Gemini within ${Math.round((opts.timeoutMs ?? 25000) / 1000)}s.` }
+      ? { ok: false, reason: 'timeout', detail: `No response from Gemini within ${Math.round((opts.timeoutMs ?? 40000) / 1000)}s.` }
       : { ok: false, reason: 'network_error', detail: `Network error contacting Gemini: ${err instanceof Error ? err.message : String(err)}` };
   }
   clearTimeout(timeout);
@@ -102,6 +112,8 @@ export async function callGemini(opts: {
       apiMessage = bodyText.slice(0, 200);
     }
     const combined = `${apiStatus} ${apiMessage}`.toLowerCase();
+    const prefix = `Gemini HTTP ${res.status}${apiStatus ? ` ${apiStatus}` : ''}: `;
+    const msg = compactDetail(apiMessage);
 
     if (res.status === 429 || combined.includes('resource_exhausted')) {
       // 429 covers both per-minute rate limits and exhausted quota/billing.
@@ -109,7 +121,7 @@ export async function callGemini(opts: {
       return {
         ok: false,
         reason: quotaLike ? 'quota_exceeded' : 'rate_limited',
-        detail: `Gemini HTTP ${res.status}${apiStatus ? ` ${apiStatus}` : ''}: ${apiMessage || 'rate limit or quota exceeded'}`,
+        detail: `${prefix}${msg || 'rate limit or quota exceeded'}`,
         httpStatus: res.status,
       };
     }
@@ -117,14 +129,22 @@ export async function callGemini(opts: {
       return {
         ok: false,
         reason: 'auth_error',
-        detail: `Gemini HTTP ${res.status}${apiStatus ? ` ${apiStatus}` : ''}: ${apiMessage || 'invalid API key'}`,
+        detail: `${prefix}${msg || 'invalid API key'}`,
+        httpStatus: res.status,
+      };
+    }
+    if (res.status === 502 || res.status === 503 || res.status === 504 || combined.includes('unavailable') || combined.includes('overloaded')) {
+      return {
+        ok: false,
+        reason: 'overloaded',
+        detail: `${prefix}${msg || 'model temporarily overloaded'}`,
         httpStatus: res.status,
       };
     }
     return {
       ok: false,
       reason: 'model_error',
-      detail: `Gemini HTTP ${res.status}${apiStatus ? ` ${apiStatus}` : ''}: ${apiMessage || 'request failed'}`,
+      detail: `${prefix}${msg || 'request failed'}`,
       httpStatus: res.status,
     };
   }
@@ -152,11 +172,13 @@ export async function callGemini(opts: {
     };
   }
 
+  // Thinking models bill their reasoning tokens as output tokens.
+  const thoughts = data.usageMetadata?.thoughtsTokenCount ?? 0;
   return {
     ok: true,
     text,
     inputTokens: data.usageMetadata?.promptTokenCount ?? 0,
-    outputTokens: data.usageMetadata?.candidatesTokenCount ?? 0,
+    outputTokens: (data.usageMetadata?.candidatesTokenCount ?? 0) + thoughts,
     model: modelName,
     httpStatus: res.status,
   };
@@ -171,6 +193,7 @@ interface GeminiResponse {
   usageMetadata?: {
     promptTokenCount?: number;
     candidatesTokenCount?: number;
+    thoughtsTokenCount?: number;
     totalTokenCount?: number;
   };
 }

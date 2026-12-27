@@ -415,7 +415,7 @@ export function ModelMachine({
 }) {
   const rect = MACHINES[lane];
   const title = lane === 'flash' ? 'Gemini Flash' : 'Gemini Pro';
-  const modelName = health ? (lane === 'flash' ? health.flashModel : health.proModel) : lane === 'flash' ? 'gemini-2.5-flash' : 'gemini-2.5-pro';
+  const modelName = health ? (lane === 'flash' ? health.flashModel : health.proModel) : lane === 'flash' ? 'gemini-3.5-flash-lite' : 'gemini-pro-latest';
   const matched = Boolean(result && !result.denied && result.model === lane);
   const active = phase !== 'idle';
   const live = Boolean(result?.live);
@@ -484,7 +484,7 @@ export function ModelMachine({
             {!live && result?.fallbackReason ? ` · ${FALLBACK_LABEL[result.fallbackReason]}` : ''}
           </div>
         ) : (
-          <div className="machine-kv">Outside our infrastructure — reached over the public internet. {lane === 'pro' ? 'Pro is ~4× the price of Flash per token.' : 'Flash is the cheap, fast lane.'}</div>
+          <div className="machine-kv">Outside our infrastructure — reached over the public internet. {lane === 'pro' ? 'Pro costs ~6× more per token than Flash.' : 'Flash is the cheap, fast lane.'}</div>
         )}
       </div>
       <div className="rivets">

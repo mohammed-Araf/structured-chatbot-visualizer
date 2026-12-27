@@ -139,9 +139,9 @@ export function SidePanel({ open, tab, onTab, onClose, session, role, health, on
 
             <div className="panel-note">
               Price table (USD per 1M tokens): Flash ${health?.pricing.flashIn ?? 0.3} in / ${health?.pricing.flashOut ?? 2.5}{' '}
-              out · Pro ${health?.pricing.proIn ?? 1.25} in / ${health?.pricing.proOut ?? 10} out. Models:{' '}
-              <span className="mono-chip">{health?.flashModel ?? 'gemini-2.5-flash'}</span>{' '}
-              <span className="mono-chip">{health?.proModel ?? 'gemini-2.5-pro'}</span>
+              out · Pro ${health?.pricing.proIn ?? 2} in / ${health?.pricing.proOut ?? 12} out. Models:{' '}
+              <span className="mono-chip">{health?.flashModel ?? 'gemini-3.5-flash-lite'}</span>{' '}
+              <span className="mono-chip">{health?.proModel ?? 'gemini-pro-latest'}</span>
             </div>
           </>
         ) : null}

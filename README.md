@@ -68,10 +68,11 @@ Browser (Next.js client)                          Server (Next.js route handlers
 - **PII redaction is a separate second layer.** Columns flagged `pii` (`employees.email`, `employees.phone`, `customers.name`, `customers.email`, `customers.phone`) are tokenised in the context sent to the model, even for roles allowed to see them internally. The canvas shows the unredacted rows as part of the internal database, and the redacted context that actually leaves the building.
 - **Only the redacted context + prompt is sent externally.** The browser never talks to Google; the API key lives only on the server (`GEMINI_API_KEY`, sent via `x-goog-api-key`).
 - **The router is deterministic and explainable** — no hidden LLM call. Signals: prompt length, analytical language, multi-part asks, context size, quantitative/strategy dataset + analysis. Score ≥ 2 → Pro, otherwise Flash. Every signal and point value is shown and logged.
-- **Costs are computed from real token usage** (`usageMetadata` from Gemini, or an explicit estimate flagged `(est.)` in simulation) using list prices:
-  - Gemini Flash: **$0.30 / 1M input**, **$2.50 / 1M output**
-  - Gemini Pro: **$1.25 / 1M input**, **$10.00 / 1M output**
+- **Costs are computed from real token usage** (`usageMetadata` from Gemini, including thinking tokens, or an explicit estimate flagged `(est.)` in simulation) using current list prices (checked against Google's pricing page, Dec 2026):
+  - Flash lane, default model **`gemini-3.5-flash-lite`**: **$0.30 / 1M input**, **$2.50 / 1M output**
+  - Pro lane, default model **`gemini-pro-latest`** (current Pro pricing — Gemini 3.1 Pro Preview at time of writing, prompts ≤ 200k): **$2.00 / 1M input**, **$12.00 / 1M output**
   - `savings = cost_same_tokens_on_Pro − actual_cost`. Pro responses show "no Flash saving" instead of pretending to save.
+  - Google's older `gemini-2.5-flash` / `gemini-2.5-pro` now return **404 for new API keys**, so the defaults above are current models; override with `GEMINI_FLASH_MODEL` / `GEMINI_PRO_MODEL`. Update `PRICING` in `lib/router.ts` if you switch models.
 
 ### Transparent fallback (no silent simulation)
 
@@ -84,7 +85,9 @@ If `GEMINI_API_KEY` is missing, rejected, out of quota, rate-limited, times out 
 - the simulation itself is built **only from the redacted rows** the model would have received, so it cannot leak anything the live model wouldn't see;
 - the top-right pill shows at a glance whether a Gemini key is configured on the server.
 
-Error mapping: missing key, HTTP 429 quota vs rate limit, invalid API key (400/401/403), timeout, network error, model error/blocked output.
+Error mapping: missing key, HTTP 429 quota vs rate limit, invalid/revoked API key (400/401/403), overloaded model (HTTP 502/503/504 / `UNAVAILABLE`), timeout (40 s), network error, deprecated/unknown model or blocked output. Upstream error text is compacted to one short line for the UI and audit log.
+
+> **Free-tier reality (tested with a real Google AI Studio free key):** the Flash lane (`gemini-3.5-flash-lite`) answers live (≈1–4 s). Google's free tier has **zero quota for Pro models**, so a Pro-routed prompt gets `HTTP 429 RESOURCE_EXHAUSTED … model: gemini-3.1-pro` and the app shows `SIMULATED — Gemini quota exceeded` with the audit entry. Enable billing on the key's project to make the Pro lane live too; nothing else needs to change.
 
 ---
 
@@ -203,9 +206,9 @@ Without a key the app runs fully in **labelled simulation** mode. To enable real
 
 ```bash
 GEMINI_API_KEY=your_google_ai_studio_key
-# optional overrides:
-GEMINI_FLASH_MODEL=gemini-2.5-flash
-GEMINI_PRO_MODEL=gemini-2.5-pro
+# optional overrides (defaults shown):
+GEMINI_FLASH_MODEL=gemini-3.5-flash-lite
+GEMINI_PRO_MODEL=gemini-pro-latest
 SESSION_SECRET=some-long-random-string
 ```
 
@@ -243,9 +246,14 @@ Notes for production:
 ## Verification done on this build
 
 - `npm run lint` (tsc strict): clean.
-- `npm run smoke`: all checks pass.
+- `npm run smoke`: 41/41 checks pass.
 - `npm run build`: production build succeeds.
-- Headless browser runs against the production server (Chromium):
+- **Live Gemini checks with a real Google AI Studio key** (free tier, key kept only in `.env.local`, which is gitignored):
+  - Intern `What is my salary?` → routed to Flash → **live** `gemini-3.5-flash-lite` response ("your base salary is $48,000 USD and your bonus is $2,000 USD…", row r5), real usage (≈428 in / 43–55 out tokens, `estimated: false`), cost ≈ $0.00024–0.00027, savings vs always-Pro ≈ $0.0011–0.0013 per call, audit `GEMINI_CALL` ok. Repeated calls succeed.
+  - HR `List all employees with their emails` → **live** Flash response; context contained `[REDACTED:EMAIL]` / `[REDACTED:PHONE]` only; the answer contained no raw email addresses.
+  - CEO `Compare online vs offline orders and analyze which channel performs better` → routed to **Pro** (`gemini-pro-latest` → gemini-3.1-pro) → Google returned `429 RESOURCE_EXHAUSTED` (free-tier Pro quota is 0) → transparently labelled **SIMULATED — Gemini quota exceeded** with the audit entry; cost/savings for the fallback are flagged estimated.
+  - With an intentionally invalid key: live call attempted → `400 API key not valid` → mapped to `auth_error` → labelled simulated fallback.
+- Headless browser runs against the production server (Chromium, simulation mode unless noted):
   - Intern own salary: packet flow completes; Excel-style scan shows `A5 = SAL-004`, `C5 = 48,000`, blocked column E; FLASH chosen; simulated fallback clearly labelled; answer saved to Intern session.
   - Intern → CEO salary / all salaries: DENIED stamp at gateway, red denial packet, zero-cost denial, audit entries `RBAC_CHECK` + `REQUEST_BLOCKED`; zooming to `salaries` shows the locked overlay over 18 requested rows.
   - CEO → salaries (18 rows, Flash) and online + offline orders (40 rows, Pro): allowed, Pro decision chip, "no Flash saving" badge for Pro.
@@ -263,5 +271,6 @@ Notes for production:
 - Role selection is a demo role-picker (no passwords) — intentional, so reviewers can try every role; the server still enforces role via signed session cookie.
 - The mutation/function-calling path (model asks backend to run a tool, backend re-checks RBAC) is not implemented yet; today the backend pre-filters all context before the model sees it.
 - HITL approval gate is on the roadmap (a human-approval machine before high-risk actions) — current guardrails are RBAC, column masking, PII redaction, audit logging, rate limiting and transparent fallback.
-- Pricing constants are from Google's published standard paid-tier text prices; update `lib/router.ts` if pricing changes.
+- Pricing constants are from Google's published standard paid-tier text prices (Dec 2026: Flash-Lite $0.30/$2.50, Pro $2.00/$12.00 per 1M tokens); update `lib/router.ts` if Google changes pricing or you switch default models.
+- Google rotates model names often: the old `gemini-2.5-*` defaults now 404 for new keys and `gemini-pro-latest` has no free-tier quota. The app surfaces both cases honestly (see live checks) and the model names are env-overridable.
 - History and audit live in the visitor's browser (`localStorage`) — perfect for a demo, not multi-device; swap in a database + auth for production use.

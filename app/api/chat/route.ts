@@ -4,7 +4,7 @@ import { SESSION_COOKIE, verifySession } from '@/lib/session';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
-export const maxDuration = 30;
+export const maxDuration = 60;
 
 // Very small in-memory rate limiter (per role). Serverless instances do not
 // share memory, so this is a best-effort guard for the demo deployment.
